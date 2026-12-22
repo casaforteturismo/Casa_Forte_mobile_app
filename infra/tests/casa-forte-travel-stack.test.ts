@@ -44,6 +44,11 @@ describe("CasaForteTravelStack", () => {
     template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
       RouteKey: "POST /users/{userId}/activation-email", AuthorizationType: "JWT"
     });
+    for (const method of ["GET", "PUT"]) {
+      template.hasResourceProperties("AWS::ApiGatewayV2::Route", {
+        RouteKey: `${method} /users/{userId}/profile`, AuthorizationType: "JWT"
+      });
+    }
     template.hasResourceProperties("AWS::ApiGatewayV2::Stage", {
       RouteSettings: { "POST /auth/activate": { ThrottlingBurstLimit: 10, ThrottlingRateLimit: 5 } }
     });
@@ -56,11 +61,18 @@ describe("CasaForteTravelStack", () => {
   it("references SMTP credentials through a secret and rejects insecure activation origins", () => {
     const smtpArn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:smtp-config-abcdef";
     const template = synthTemplate("dev", ["https://portal.example.test"], {
-      clientActivationBaseUrl: "https://portal.example.test", smtpConfigSecretArn: smtpArn
+      clientActivationBaseUrl: "https://portal.example.test", smtpConfigSecretArn: smtpArn,
+      clientIosAppUrl: "https://ios.example.test/install",
+      clientAndroidAppUrl: "https://android.example.test/install"
     });
     template.hasResourceProperties("AWS::Lambda::Function", {
       FunctionName: "casa-forte-resend-client-activation-dev",
-      Environment: { Variables: Match.objectLike({ CLIENT_ACTIVATION_BASE_URL: "https://portal.example.test", SMTP_CONFIG_SECRET_ID: smtpArn }) }
+      Environment: { Variables: Match.objectLike({
+        CLIENT_ACTIVATION_BASE_URL: "https://portal.example.test",
+        SMTP_CONFIG_SECRET_ID: smtpArn,
+        CLIENT_IOS_APP_URL: "https://ios.example.test/install",
+        CLIENT_ANDROID_APP_URL: "https://android.example.test/install"
+      }) }
     });
     expect(() => synthTemplate("dev", ["*"], { clientActivationBaseUrl: "http://localhost:3333" })).toThrow(/HTTPS/);
     expect(JSON.stringify(template.toJSON())).not.toContain("SMTP_PASSWORD");
@@ -337,7 +349,7 @@ describe("CasaForteTravelStack", () => {
 
     template.hasResourceProperties("AWS::ApiGatewayV2::Api", {
       CorsConfiguration: {
-        AllowMethods: ["OPTIONS", "GET", "POST", "DELETE"],
+        AllowMethods: ["OPTIONS", "GET", "POST", "PUT", "DELETE"],
         AllowHeaders: ["authorization", "content-type", "x-amz-date", "x-amz-security-token"]
       }
     });

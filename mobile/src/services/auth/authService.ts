@@ -2,6 +2,7 @@ import { Amplify } from "aws-amplify";
 import { confirmSignIn, fetchAuthSession, signIn, signOut, getCurrentUser } from "aws-amplify/auth";
 import * as SecureStore from "expo-secure-store";
 import { env } from "@config/env";
+import type { ActivateClientResult, FirstAccessInput } from "@features/admin/generated/clientActivation";
 
 const localSessionKey = "casa_forte_local_session_v1";
 
@@ -35,10 +36,14 @@ type LocalLoginResponse = {
   };
 };
 
-export type MobileAuthRole = "ADMIN" | "SELLER" | "CLIENT";
+export type MobileAuthRole = "CLIENT";
 
-const isMobileAuthRole = (value: unknown): value is MobileAuthRole =>
-  value === "ADMIN" || value === "SELLER" || value === "CLIENT";
+export class ClientOnlyAccessError extends Error {
+  constructor() {
+    super("O aplicativo é exclusivo para clientes. Administradores e vendedores devem usar o painel web.");
+    this.name = "ClientOnlyAccessError";
+  }
+}
 
 const getRoleFromGroups = (groups: unknown): MobileAuthRole | undefined => {
   const groupNames = Array.isArray(groups)
@@ -47,8 +52,9 @@ const getRoleFromGroups = (groups: unknown): MobileAuthRole | undefined => {
       ? [groups]
       : [];
 
-  if (groupNames.includes("ADMIN")) return "ADMIN";
-  if (groupNames.includes("SELLER")) return "SELLER";
+  // Internal groups take precedence on the API, so mixed-role accounts must
+  // also use the web portal instead of receiving an administrative API scope.
+  if (groupNames.includes("ADMIN") || groupNames.includes("SELLER")) return undefined;
   if (groupNames.includes("CLIENT")) return "CLIENT";
   return undefined;
 };
@@ -76,7 +82,7 @@ const getStoredLocalSession = async () => {
   try {
     const session = JSON.parse(raw) as LocalSession;
 
-    if (!session.accessToken || session.expiresAt <= Date.now()) {
+    if (!session.accessToken || !Number.isFinite(session.expiresAt) || session.expiresAt <= Date.now() || !session.user?.userId) {
       await SecureStore.deleteItemAsync(localSessionKey);
       return null;
     }
@@ -85,6 +91,33 @@ const getStoredLocalSession = async () => {
   } catch {
     await SecureStore.deleteItemAsync(localSessionKey);
     return null;
+  }
+};
+
+const clearLocalSession = async (accessToken?: string) => {
+  if (accessToken) {
+    try {
+      await fetch(`${env.apiBaseUrl.replace(/\/+$/, "")}/auth/logout`, {
+        method: "POST", headers: { authorization: `Bearer ${accessToken}` }
+      });
+    } catch { /* Remove the device session even when the API cannot be reached. */ }
+  }
+  await SecureStore.deleteItemAsync(localSessionKey);
+};
+
+const getClientLocalSession = async () => {
+  const session = await getStoredLocalSession();
+  if (session && session.user.role !== "CLIENT") {
+    await clearLocalSession(session.accessToken);
+    throw new ClientOnlyAccessError();
+  }
+  return session;
+};
+
+const assertCognitoClientRole = async (session: Awaited<ReturnType<typeof fetchAuthSession>>) => {
+  if (getRoleFromGroups(session.tokens?.accessToken?.payload["cognito:groups"]) !== "CLIENT") {
+    await signOut().catch(() => {});
+    throw new ClientOnlyAccessError();
   }
 };
 
@@ -105,6 +138,11 @@ const signInLocal = async (input: SignInInput) => {
 
   if (!response.ok || !user || !accessToken) {
     throw new Error(body.error?.message ?? "Nao foi possivel entrar no servidor local.");
+  }
+
+  if (user.role !== "CLIENT") {
+    await clearLocalSession(accessToken);
+    throw new ClientOnlyAccessError();
   }
 
   const session: LocalSession = {
@@ -178,6 +216,21 @@ export const getSignInStepMessage = (step?: string) =>
     : "Nao foi possivel concluir a entrada agora.";
 
 export const authService = {
+  async completeFirstAccess(input: FirstAccessInput) {
+    const response = await fetch(`${env.apiBaseUrl.replace(/\/+$/, "")}/auth/activate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input)
+    });
+    const body = (await response.json().catch(() => ({}))) as {
+      data?: ActivateClientResult;
+      error?: { message?: string };
+    };
+    if (!response.ok || body.data?.activated !== true) {
+      throw new Error(body.error?.message ?? "Não foi possível concluir o primeiro acesso.");
+    }
+  },
+
   async signIn(input: SignInInput) {
     if (isLocalAuthEnabled()) {
       return signInLocal(input);
@@ -207,6 +260,7 @@ export const authService = {
       output = await confirmSignIn({ challengeResponse: "TOTP" });
     }
 
+    if (output.isSignedIn) await assertCognitoClientRole(await fetchAuthSession());
     return output;
   },
 
@@ -217,25 +271,15 @@ export const authService = {
       throw new Error("Informe o código de seis dígitos do aplicativo autenticador.");
     }
 
-    return confirmSignIn({ challengeResponse: normalizedCode });
+    const output = await confirmSignIn({ challengeResponse: normalizedCode });
+    if (output.isSignedIn) await assertCognitoClientRole(await fetchAuthSession());
+    return output;
   },
 
   async signOut() {
     if (isLocalAuthEnabled()) {
       const session = await getStoredLocalSession();
-      if (session) {
-        try {
-          await fetch(`${env.apiBaseUrl.replace(/\/+$/, "")}/auth/logout`, {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${session.accessToken}`
-            }
-          });
-        } catch {
-          // Clear the client session even when the local server cannot be reached.
-        }
-      }
-      await SecureStore.deleteItemAsync(localSessionKey);
+      await clearLocalSession(session?.accessToken);
       return;
     }
 
@@ -244,54 +288,45 @@ export const authService = {
 
   async getCurrentUser() {
     if (isLocalAuthEnabled()) {
-      const session = await getStoredLocalSession();
+      const session = await getClientLocalSession();
 
       if (!session) {
         throw new Error("Sessao local nao encontrada");
       }
 
-      if (!isMobileAuthRole(session.user.role)) {
-        await authService.signOut();
-        throw new Error("A conta não tem um perfil de acesso válido para o app Casa Forte.");
-      }
-
-      return session.user;
+      return { ...session.user, role: "CLIENT" as const };
     }
 
     assertAuthConfigured();
 
     const session = await fetchAuthSession();
-    const role = getRoleFromGroups(session.tokens?.accessToken?.payload["cognito:groups"]);
-
-    if (!role) {
-      await authService.signOut();
-      throw new Error("A conta não tem um perfil de acesso válido para o app Casa Forte.");
-    }
-
-    return { ...(await getCurrentUser()), role };
+    await assertCognitoClientRole(session);
+    return { ...(await getCurrentUser()), role: "CLIENT" as const };
   },
 
   async getAccessToken() {
     if (isLocalAuthEnabled()) {
-      const session = await getStoredLocalSession();
+      const session = await getClientLocalSession();
       return session?.accessToken ?? null;
     }
 
     assertAuthConfigured();
 
     const session = await fetchAuthSession();
+    if (session.tokens?.accessToken) await assertCognitoClientRole(session);
     return session.tokens?.accessToken?.toString() ?? null;
   },
 
   async getIdToken() {
     if (isLocalAuthEnabled()) {
-      const session = await getStoredLocalSession();
+      const session = await getClientLocalSession();
       return session?.idToken ?? session?.accessToken ?? null;
     }
 
     assertAuthConfigured();
 
     const session = await fetchAuthSession();
+    if (session.tokens?.accessToken || session.tokens?.idToken) await assertCognitoClientRole(session);
     return session.tokens?.idToken?.toString() ?? null;
   }
 };

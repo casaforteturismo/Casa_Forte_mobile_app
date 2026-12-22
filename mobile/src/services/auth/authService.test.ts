@@ -50,6 +50,13 @@ describe("authService", () => {
     vi.clearAllMocks();
     env.authProvider = "cognito";
     mocks.secureStore.getItemAsync.mockResolvedValue(null);
+    mocks.signOut.mockResolvedValue(undefined);
+    mocks.fetchAuthSession.mockResolvedValue({
+      tokens: {
+        accessToken: { payload: { "cognito:groups": ["CLIENT"] }, toString: () => "access-token" },
+        idToken: { toString: () => "id-token" }
+      }
+    });
     vi.stubGlobal("fetch", mocks.fetch);
   });
 
@@ -69,10 +76,25 @@ describe("authService", () => {
     });
   });
 
+  it("sends the first-access password to the activation API without creating a session", async () => {
+    const input = {
+      email: "ana@example.test",
+      temporaryPassword: "a".repeat(32),
+      password: "NewPassword#2026"
+    };
+    mocks.fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ data: { activated: true } }) });
+    await expect(authService.completeFirstAccess(input)).resolves.toBeUndefined();
+    expect(mocks.fetch).toHaveBeenCalledWith("https://api.test/auth/activate", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input)
+    });
+    expect(mocks.secureStore.setItemAsync).not.toHaveBeenCalled();
+    expect(mocks.signIn).not.toHaveBeenCalled();
+  });
+
   it("returns access and id tokens from the current session", async () => {
     mocks.fetchAuthSession.mockResolvedValue({
       tokens: {
-        accessToken: { toString: () => "access-token" },
+        accessToken: { payload: { "cognito:groups": ["CLIENT"] }, toString: () => "access-token" },
         idToken: { toString: () => "id-token" }
       }
     });
@@ -165,16 +187,16 @@ describe("authService", () => {
     env.authProvider = "local";
     mocks.secureStore.getItemAsync.mockResolvedValue(
       JSON.stringify({
-        accessToken: "seller-token",
+        accessToken: "client-token",
         expiresAt: Date.now() + 60_000,
-        user: { username: "Vendedor", userId: "seller-001", role: "SELLER" }
+        user: { username: "Cliente", userId: "client-001", role: "CLIENT" }
       })
     );
 
     await expect(authService.getCurrentUser()).resolves.toEqual({
-      username: "Vendedor",
-      userId: "seller-001",
-      role: "SELLER"
+      username: "Cliente",
+      userId: "client-001",
+      role: "CLIENT"
     });
   });
 
@@ -192,22 +214,14 @@ describe("authService", () => {
   });
 
   it.each([
-    { groups: ["ADMIN"], role: "ADMIN" },
-    { groups: ["SELLER"], role: "SELLER" },
-    { groups: ["CLIENT"], role: "CLIENT" },
-    { groups: ["CLIENT", "ADMIN"], role: "ADMIN" }
-  ])("maps Cognito role groups $groups to $role", async ({ groups, role }) => {
+    ["ADMIN"], ["SELLER"], ["CLIENT", "ADMIN"], ["CLIENT", "SELLER"], ["UNKNOWN"], []
+  ])("rejects restored Cognito sessions with non-client groups %j", async (...groups) => {
       mocks.fetchAuthSession.mockResolvedValue({
         tokens: { accessToken: { payload: { "cognito:groups": groups } } }
       });
-      mocks.getCurrentUser.mockResolvedValue({ username: "usuario@example.com" });
-
-      await expect(authService.getCurrentUser()).resolves.toEqual({
-        username: "usuario@example.com",
-        role
-      });
-      expect(mocks.signOut).not.toHaveBeenCalled();
-      expect(mocks.getCurrentUser).toHaveBeenCalledOnce();
+      await expect(authService.getCurrentUser()).rejects.toThrow("exclusivo para clientes");
+      expect(mocks.signOut).toHaveBeenCalledOnce();
+      expect(mocks.getCurrentUser).not.toHaveBeenCalled();
     });
 
   it("clears Cognito sessions without a supported app role", async () => {
@@ -216,7 +230,7 @@ describe("authService", () => {
     });
 
     await expect(authService.getCurrentUser()).rejects.toThrow(
-      "A conta não tem um perfil de acesso válido para o app Casa Forte."
+      "exclusivo para clientes"
     );
     expect(mocks.signOut).toHaveBeenCalledOnce();
     expect(mocks.getCurrentUser).not.toHaveBeenCalled();
@@ -283,5 +297,64 @@ describe("authService", () => {
       "Informe o código de seis dígitos do aplicativo autenticador."
     );
     expect(mocks.confirmSignIn).not.toHaveBeenCalled();
+  });
+
+  it.each(["ADMIN", "SELLER", "UNKNOWN", undefined])("rejects local sign-in for role %s without storing its token", async (role) => {
+    env.authProvider = "local";
+    mocks.fetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ data: { accessToken: "blocked-token", user: { userId: "internal-1", username: "Interno", role } } })
+    });
+    mocks.fetch.mockResolvedValueOnce({ ok: true });
+    await expect(authService.signIn({ username: "internal@example.test", password: "Password#2026" })).rejects.toThrow("painel web");
+    expect(mocks.secureStore.setItemAsync).not.toHaveBeenCalled();
+    expect(mocks.fetch).toHaveBeenLastCalledWith("https://api.test/auth/logout", {
+      method: "POST", headers: { authorization: "Bearer blocked-token" }
+    });
+    expect(mocks.secureStore.deleteItemAsync).toHaveBeenCalledWith("casa_forte_local_session_v1");
+  });
+
+  it.each(["ADMIN", "SELLER", "UNKNOWN", undefined])("clears an old local session with role %s on restore", async (role) => {
+    env.authProvider = "local";
+    mocks.secureStore.getItemAsync.mockResolvedValue(JSON.stringify({
+      accessToken: "old-token", expiresAt: Date.now() + 60_000,
+      user: { userId: "old-user", username: "Interno", role }
+    }));
+    mocks.fetch.mockRejectedValueOnce(new Error("Offline"));
+    await expect(authService.getCurrentUser()).rejects.toThrow("exclusivo para clientes");
+    expect(mocks.secureStore.deleteItemAsync).toHaveBeenCalledWith("casa_forte_local_session_v1");
+  });
+
+  it.each(["getAccessToken", "getIdToken"] as const)("does not expose an old local administrator session through %s", async (method) => {
+    env.authProvider = "local";
+    mocks.secureStore.getItemAsync.mockResolvedValue(JSON.stringify({
+      accessToken: "admin-token", idToken: "admin-id", expiresAt: Date.now() + 60_000,
+      user: { userId: "admin", username: "Interno", role: "ADMIN" }
+    }));
+    mocks.fetch.mockResolvedValueOnce({ ok: true });
+    await expect(authService[method]()).rejects.toThrow("painel web");
+    expect(mocks.secureStore.deleteItemAsync).toHaveBeenCalledOnce();
+  });
+
+  it.each(["getAccessToken", "getIdToken"] as const)("rejects Cognito administrative tokens through %s", async (method) => {
+    mocks.fetchAuthSession.mockResolvedValue({
+      tokens: { accessToken: { payload: { "cognito:groups": ["CLIENT", "ADMIN"] }, toString: () => "admin-token" }, idToken: { toString: () => "admin-id" } }
+    });
+    await expect(authService[method]()).rejects.toThrow("exclusivo para clientes");
+    expect(mocks.signOut).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a non-client Cognito account immediately after sign-in", async () => {
+    mocks.signIn.mockResolvedValueOnce({ isSignedIn: true, nextStep: { signInStep: "DONE" } });
+    mocks.fetchAuthSession.mockResolvedValueOnce({ tokens: { accessToken: { payload: { "cognito:groups": ["SELLER"] } } } });
+    await expect(authService.signIn({ username: "seller@example.test", password: "Password#2026" })).rejects.toThrow("painel web");
+    expect(mocks.signOut).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects a non-client account after successful MFA", async () => {
+    mocks.confirmSignIn.mockResolvedValueOnce({ isSignedIn: true, nextStep: { signInStep: "DONE" } });
+    mocks.fetchAuthSession.mockResolvedValueOnce({ tokens: { accessToken: { payload: { "cognito:groups": ["ADMIN"] } } } });
+    await expect(authService.confirmMfaCode("123456")).rejects.toMatchObject({ name: "ClientOnlyAccessError" });
+    expect(mocks.signOut).toHaveBeenCalledOnce();
   });
 });

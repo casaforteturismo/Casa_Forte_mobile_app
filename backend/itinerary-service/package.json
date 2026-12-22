@@ -5,8 +5,11 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "local:start": "node dist/local-server.js",
-    "local:dev": "npm run build && node dist/local-server.js",
+    "local:start": "node --env-file-if-exists=.env dist/local-server.js",
+    "local:dev": "npm run build && npm run local:start",
+    "db:migrate": "npm run build && node --env-file-if-exists=.env dist/storage/cli.js migrate",
+    "db:check": "npm run build && node --env-file-if-exists=.env dist/storage/cli.js check",
+    "db:import-local": "npm run build && node --env-file-if-exists=.env dist/storage/cli.js import-local",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
@@ -19,13 +22,16 @@
     "@aws-sdk/s3-request-presigner": "^3.1062.0",
     "aws-jwt-verify": "^4.0.1",
     "nodemailer": "^10.6.1",
+    "pg": "^8.23.1",
     "ulid": "^2.3.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/aws-lambda": "^8.10.138",
     "@types/node": "^20.12.12",
     "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
     "esbuild": "^0.28.0",
     "typescript": "^5.4.5",
     "vitest": "^4.1.7"

@@ -13,7 +13,9 @@ Este repositorio contem quatro partes principais:
 - `backend/itinerary-service`: API Node.js/TypeScript com servidor local, autenticacao, usuarios, viagens e documentos.
 - `infra`: alternativa serverless em AWS CDK com Cognito, DynamoDB, S3, API Gateway e Lambdas.
 
-Hoje o caminho principal de uso e a pilha local: um servidor Node roda na rede interna, serve a API, entrega o web depois do build e persiste dados em arquivos locais. A pasta `infra` permanece como base para evoluir a operacao para AWS quando necessario.
+Hoje o caminho principal de uso e a pilha Node: um servidor serve a API e entrega o web depois do build. Com `DATABASE_URL`, dados e PDFs ficam no PostgreSQL do Neon; sem essa variavel, permanecem os arquivos locais. Consulte a [configuracao do Neon](docs/neon.md) para conectar o banco e importar dados existentes. A pasta `infra` permanece como alternativa AWS.
+
+Para uma implantacao temporaria de homologacao com o Neon, use o blueprint [`render.yaml`](render.yaml) e siga o [guia do Render](docs/render-staging.md). O perfil Android EAS `render-staging` exige a URL HTTPS publica da API em `EXPO_PUBLIC_API_BASE_URL` no ambiente `preview` do projeto Expo.
 
 ## Perfis de acesso
 
@@ -49,7 +51,7 @@ API local em http://localhost:3333
    +-- web/dist
 ```
 
-O servidor local substitui, no ambiente atual, servicos como Cognito, DynamoDB e S3. O primeiro administrador precisa ser criado pelo bootstrap protegido abaixo; sessoes, viagens e PDFs ficam no armazenamento local.
+O servidor Node substitui, no ambiente atual, servicos como Cognito, DynamoDB e S3. O primeiro administrador precisa ser criado pelo bootstrap protegido abaixo. O diagrama mostra o modo JSON; com `DATABASE_URL`, sessoes, viagens, CRM, demais modulos e PDFs ficam no Neon, mantendo as mesmas rotas de API.
 
 ## Requisitos
 
@@ -120,7 +122,7 @@ Ou abra:
 scripts/start-local-stack.cmd
 ```
 
-O script faz o build do web, faz o build da API local e inicia o servidor na porta `3333`. Por seguranca, a API aceita conexoes somente de `127.0.0.1` e nao pode ser vinculada diretamente a uma interface de rede.
+O script faz o build do web, faz o build da API local e inicia o servidor na porta `3333`. Por seguranca, no modo local a API aceita conexoes somente de `127.0.0.1`. Apenas o modo explicito `APP_HOSTING_MODE=render` liga na interface exigida pela plataforma hospedada.
 
 Depois acesse:
 
@@ -205,6 +207,8 @@ Mudancas nativas exigem novo APK.
 
 O painel web fica em `web` e usa React, Vite, Tailwind e TypeScript.
 
+Na pilha local, o painel inclui **Relacionamento** e **Tarefas**: contatos sem conta no app, funil de oportunidades, responsáveis, próximas ações e histórico. Consulte o [guia do CRM comercial](docs/crm-comercial.md).
+
 Durante o uso da pilha local, o web e servido por `http://127.0.0.1:3333` depois do build. Para desenvolvimento isolado:
 
 ```powershell
@@ -250,7 +254,7 @@ GET /downloads/{downloadId}
 GET /health
 ```
 
-Os dados locais ficam em:
+No modo JSON (sem `DATABASE_URL`), os dados locais ficam em:
 
 - `backend/local-data/db.json`
 - `backend/local-data/uploads`
@@ -344,8 +348,12 @@ O workflow `.github/workflows/ci.yml` executa validacoes equivalentes no GitHub 
 
 ## Documentacao complementar
 
+- `docs/gestao-completa.md`: fluxo completo do CRM, operação, financeiro, app/offline, permissões e integrações pendentes.
+- `docs/revisao-logica-componentes.md`: correções de regras de negócio, sessão, componentes e consistência entre módulos, com a cobertura de validação.
+- `docs/implementacao-etapas.md`: andamento das adaptações inspiradas na análise funcional.
 - `docs/BLUEPRINT.md`: arquitetura serverless, RBAC, modelagem DynamoDB, seguranca e fases futuras.
 - `docs/EXTERNAL_APIS.md`: notas sobre integracoes externas.
 - `mobile/README.md`: detalhes do app mobile, APK e updates.
 - `backend/itinerary-service/README.md`: endpoints e variaveis do backend.
+- `docs/neon.md`: conexao Neon/PostgreSQL, migracoes, importacao de dados e PDFs.
 - `infra/README.md`: deploy AWS/CDK e configuracoes de seguranca.

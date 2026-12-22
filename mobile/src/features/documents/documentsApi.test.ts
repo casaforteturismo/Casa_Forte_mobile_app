@@ -26,6 +26,14 @@ const document = {
 };
 
 describe("documentsApi", () => {
+  it("encodes trip and document identifiers as individual URL segments", async () => {
+    mocks.get.mockResolvedValue({ data: { data: { documents: [] } } });
+    mocks.post.mockResolvedValue({ data: { data: {} } });
+    await documentsApi.listForTrip("trip/with space");
+    expect(mocks.get).toHaveBeenCalledWith("/trips/trip%2Fwith%20space/documents");
+    await documentsApi.createDownloadUrl({ tripId: "trip/one", documentId: "doc?one" });
+    expect(mocks.post).toHaveBeenCalledWith("/trips/trip%2Fone/documents/doc%3Fone/download-url", {});
+  });
   it("lists documents for a trip", async () => {
     mocks.get.mockResolvedValue({
       data: {

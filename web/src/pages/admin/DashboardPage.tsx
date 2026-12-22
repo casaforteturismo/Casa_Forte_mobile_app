@@ -16,6 +16,7 @@ import {
 } from "../../mock";
 import { usePortalData } from "../../data/PortalDataContext";
 import { useAuth } from "../../App";
+import { upcomingTrips } from "./commercial";
 
 type DashboardClient = {
   clientId: string;
@@ -88,9 +89,8 @@ export default function AdminDashboard() {
   const inProgress = trips.filter((t) => t.status === "IN_PROGRESS").length;
   const draft = trips.filter((t) => t.status === "DRAFT").length;
 
-  const recentTrips = [...trips]
-    .sort((a, b) => a.startDate.localeCompare(b.startDate))
-    .slice(0, 5);
+  const upcoming = upcomingTrips(trips);
+  const recentTrips = upcoming.slice(0, 5);
   const activeClientsCount = clients.filter((client) => client.active).length;
 
   const kpis = [
@@ -176,6 +176,7 @@ export default function AdminDashboard() {
           </div>
 
           <div className="divide-y divide-line">
+            {!isLoading && !error && !recentTrips.length ? <p className="px-5 py-6 text-sm font-semibold text-muted">Nenhuma viagem futura na carteira.</p> : null}
             {recentTrips.map((trip) => (
               <div key={trip.tripId} className="flex items-center gap-3 px-5 py-3.5 hover:bg-beige/50 transition-colors">
                 <div className={`w-8 h-8 rounded-lg bg-gradient-to-br ${getDestinationGradient(trip.imageKey)} flex-shrink-0`} />
@@ -245,7 +246,7 @@ export default function AdminDashboard() {
             {inProgress > 0 ? `${inProgress} cliente${inProgress > 1 ? "s" : ""} em viagem agora` : "Nenhum cliente em viagem no momento"}
           </p>
           <p className="text-xs text-muted font-semibold mt-0.5">
-            {confirmed} viagens confirmadas nos próximos meses
+            {upcoming.filter((trip) => trip.status === "CONFIRMED").length} viagens futuras confirmadas
           </p>
         </div>
       </div>

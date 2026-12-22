@@ -1,8 +1,7 @@
 import type { Client, TravelDocument, Trip } from "../types";
 import { formatFileSize, getDocumentLabel } from "../mock";
+import { getPublishedAgency } from "../data/AgencyContext";
 
-const consultantPhone = "5581999657567";
-const consultantEmail = "george.lira@casaforteturismo.com.br";
 
 const normalizeFileName = (value: string) =>
   value
@@ -81,11 +80,15 @@ const openExternalUrl = (url: string) => {
 };
 
 export const openConsultantWhatsApp = (message: string) => {
+  const consultantPhone = getPublishedAgency().whatsappNumber;
+  if (!consultantPhone) { window.alert("O WhatsApp da agência ainda não está disponível. Use os demais canais de atendimento."); return; }
   const url = `https://wa.me/${consultantPhone}?text=${encodeURIComponent(message)}`;
   openExternalUrl(url);
 };
 
 export const openConsultantEmail = (subject: string, body: string) => {
+  const consultantEmail = getPublishedAgency().supportEmail;
+  if (!consultantEmail) { window.alert("O e-mail de atendimento ainda não está disponível."); return; }
   window.location.href = `mailto:${consultantEmail}?subject=${encodeURIComponent(
     subject
   )}&body=${encodeURIComponent(body)}`;

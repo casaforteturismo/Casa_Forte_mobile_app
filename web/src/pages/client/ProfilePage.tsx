@@ -15,14 +15,16 @@ import { useAuth } from "../../App";
 import { formatDate, getDestinationImage, isClientVisibleTrip } from "../../mock";
 import { openConsultantEmail, openConsultantWhatsApp } from "../../utils/browserActions";
 import { usePortalData } from "../../data/PortalDataContext";
+import { useAgency } from "../../data/AgencyContext";
 
 export default function ClientProfile() {
   const { auth, logout } = useAuth();
   const { documents: portalDocuments, trips: portalTrips } = usePortalData();
   const navigate = useNavigate();
+  const { agency } = useAgency();
 
   const trips = portalTrips.filter(
-    (trip) => trip.clientId === auth?.clientId && isClientVisibleTrip(trip)
+    (trip) => (Boolean(auth?.accessToken) || trip.clientId === auth?.clientId) && isClientVisibleTrip(trip)
   );
   const tripIds = trips.map((trip) => trip.tripId);
   const documents = portalDocuments.filter((doc) => tripIds.includes(doc.tripId));
@@ -39,7 +41,7 @@ export default function ClientProfile() {
   };
 
   const userEmail = auth?.email ?? "cliente@casaforte.local";
-  const userPhone = "(81) 99999-1234";
+  const userPhone = "Telefone não informado";
 
   return (
     <div className="w-full px-4 py-6 lg:px-8 lg:py-8 xl:px-10 2xl:px-12">
@@ -173,7 +175,7 @@ export default function ClientProfile() {
                 <MessageCircle className="h-6 w-6" />
               </span>
               <div className="min-w-0 flex-1">
-                <h2 className="text-xl font-black leading-tight">George Lira</h2>
+                <h2 className="text-xl font-black leading-tight">{agency.supportName}</h2>
                 <p className="mt-1 text-sm font-semibold text-white/70">Consultor Casa Forte</p>
               </div>
             </div>
@@ -187,7 +189,7 @@ export default function ClientProfile() {
               className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-white px-4 py-3 text-sm font-extrabold text-pine transition hover:bg-champagne"
               onClick={() =>
                 openConsultantWhatsApp(
-                  `Olá, sou ${auth?.username ?? "cliente Casa Forte"} e quero falar com George.`
+                  `Olá, sou ${auth?.username ?? "cliente Casa Forte"} e quero falar com o atendimento.`
                 )
               }
             >

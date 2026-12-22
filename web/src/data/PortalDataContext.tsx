@@ -4,16 +4,19 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 import { MOCK_DOCUMENTS, MOCK_TRIPS } from "../mock";
-import { portalApi } from "../services/portalApi";
+import { portalApi, PortalApiError } from "../services/portalApi";
+import { offlineTrips } from "../services/offlineTrips";
 import type {
   AuthState,
   ExtractableTravelDocumentType,
   TravelDocument,
   Trip,
+  UpsertTripInput,
   TripTravelDetails,
 } from "../types";
 import { downloadTravelDocument } from "../utils/browserActions";
@@ -24,8 +27,6 @@ type PortalDataState = {
   trips: Trip[];
   documents: TravelDocument[];
 };
-
-export type UpsertTripInput = Omit<Trip, "tripId"> & { tripId?: string };
 
 export type NewTravelDocument = Omit<TravelDocument, "documentId" | "createdAt"> & {
   uploadFile?: File;
@@ -106,8 +107,10 @@ export const PortalDataProvider = ({
   const accessToken = auth?.accessToken;
   const isRemote = Boolean(accessToken);
   const isAdmin = auth?.mode === "admin";
+  const refreshVersion = useRef(0);
 
   const refresh = useCallback(async () => {
+    const revision = ++refreshVersion.current;
     if (!accessToken) {
       setState(loadInitialState());
       setError(undefined);
@@ -123,21 +126,34 @@ export const PortalDataProvider = ({
       const documentGroups = await Promise.all(
         trips.map((trip) => portalApi.listDocumentsForTrip(accessToken, trip.tripId))
       );
-
+      if (revision !== refreshVersion.current) return;
       setState({
         trips,
         documents: documentGroups.flat(),
       });
     } catch (caughtError) {
+      if (revision !== refreshVersion.current) return;
+      if (!(caughtError instanceof PortalApiError && [401, 403].includes(caughtError.status)) && auth?.clientId) {
+        try {
+          const cached = await offlineTrips.list(auth.clientId);
+          if (revision !== refreshVersion.current) return;
+          if (cached.length) {
+            setState({ trips: cached.map((item) => item.trip), documents: cached.flatMap((item) => item.documents) });
+            setError("Sem conexão com o servidor. Exibindo as viagens salvas para uso offline.");
+            return;
+          }
+        } catch { /* Keep the connection error when this browser has no saved version. */ }
+      }
       setError(caughtError instanceof Error ? caughtError.message : "Nao foi possivel carregar dados.");
       setState({ trips: [], documents: [] });
     } finally {
-      setIsLoading(false);
+      if (revision === refreshVersion.current) setIsLoading(false);
     }
-  }, [accessToken]);
+  }, [accessToken, auth?.clientId]);
 
   useEffect(() => {
     void refresh();
+    return () => { refreshVersion.current += 1; };
   }, [refresh]);
 
   useEffect(() => {
@@ -157,6 +173,7 @@ export const PortalDataProvider = ({
       isAdmin,
       refresh,
       upsertTrip: async (trip) => {
+        refreshVersion.current += 1; setIsLoading(false);
         if (accessToken) {
           const savedTrip = await portalApi.upsertTrip(accessToken, trip);
 
@@ -178,9 +195,10 @@ export const PortalDataProvider = ({
           return savedTrip;
         }
 
+        const { expectedUpdatedAt: _expectedUpdatedAt, ...tripData } = trip;
         const savedTrip: Trip = {
-          ...trip,
-          tripId: trip.tripId ?? `local-${Date.now()}`,
+          ...tripData,
+          tripId: tripData.tripId ?? `local-${Date.now()}`,
         };
 
         setState((current) => {
@@ -199,6 +217,7 @@ export const PortalDataProvider = ({
         return savedTrip;
       },
       addDocument: async (document) => {
+        refreshVersion.current += 1; setIsLoading(false);
         if (accessToken) {
           if (!document.uploadFile) {
             throw new Error("Selecione o PDF para enviar ao banco compartilhado.");
@@ -261,6 +280,7 @@ export const PortalDataProvider = ({
         return nextDocument;
       },
       updateTripTravelDetails: async (document, documentType, fields) => {
+        refreshVersion.current += 1; setIsLoading(false);
         if (document.status !== "AVAILABLE" || document.documentType !== documentType) {
           throw new Error("O documento precisa estar liberado e corresponder ao serviço selecionado.");
         }
@@ -292,6 +312,7 @@ export const PortalDataProvider = ({
         }));
       },
       updateDocumentStatus: async (document, status) => {
+        refreshVersion.current += 1; setIsLoading(false);
         let updatedDocument: TravelDocument = {
           ...document,
           status,
@@ -317,6 +338,7 @@ export const PortalDataProvider = ({
         return updatedDocument;
       },
       removeDocument: async (documentId) => {
+        refreshVersion.current += 1; setIsLoading(false);
         const currentDocument = state.documents.find((document) => document.documentId === documentId);
 
         if (accessToken && currentDocument) {

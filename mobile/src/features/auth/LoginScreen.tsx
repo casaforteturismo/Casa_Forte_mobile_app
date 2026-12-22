@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -14,9 +14,12 @@ import {
   TextInput,
   View
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { getDisplayErrorMessage } from "@shared/errors";
 import { env } from "@config/env";
 import { buildWhatsAppUrl } from "@features/support/whatsapp";
+import { authService } from "@services/auth/authService";
+import { clientActivationContract } from "@features/admin/generated/clientActivation";
 import { useAuth } from "./AuthProvider";
 
 type AsyncState = {
@@ -39,6 +42,8 @@ const colors = {
 
 const loginBackground = require("../../../assets/login-travel-photo.png");
 const brandSymbol = require("../../../assets/casa-forte-symbol.png");
+const activationPassword = clientActivationContract.FirstAccessInput.properties.password;
+const passwordPolicy = new RegExp(activationPassword.pattern);
 
 const AuthButton = ({
   label,
@@ -82,29 +87,73 @@ const AuthButton = ({
   </Pressable>
 );
 
-export const LoginScreen = () => {
+export const LoginScreen = () => env.demoMode ? <DemoLoginScreen /> : <LiveLoginScreen />;
+
+const DemoLoginScreen = () => {
+  const auth = useAuth();
+  return <ImageBackground source={loginBackground} resizeMode="cover" style={styles.background}>
+    <StatusBar barStyle="dark-content" /><View style={styles.lightVeil} />
+    <SafeAreaView style={styles.keyboardView}><ScrollView contentContainerStyle={[styles.scrollContent, { justifyContent: "center", gap: 24 }]}>
+      <Image source={brandSymbol} resizeMode="contain" style={styles.brandSymbol} />
+      <View style={styles.copyBlock}><Text style={styles.title}>Sua viagem começa aqui.</Text><Text style={styles.subtitle}>Conheça a experiência Casa Forte com viagens, reservas e documentos de demonstração.</Text></View>
+      <View style={styles.bottomBlock}><AuthButton label="Entrar na demonstração" onPress={() => void auth.signIn("", "")} /><Text style={styles.feedbackText}>Dados fictícios para explorar o app.</Text></View>
+    </ScrollView></SafeAreaView>
+  </ImageBackground>;
+};
+
+const LiveLoginScreen = () => {
   const auth = useAuth();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [isPasswordVisible, setIsPasswordVisible] = useState(false);
+  const [firstAccess, setFirstAccess] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
   const [mfaCode, setMfaCode] = useState("");
   const [state, setState] = useState<AsyncState>(initialAsyncState);
+  const submitting = useRef(false);
+  const passwordRef = useRef<TextInput>(null);
+  const newPasswordRef = useRef<TextInput>(null);
+  const confirmationRef = useRef<TextInput>(null);
 
   const canSubmit = auth.mfaChallenge
     ? /^\d{6}$/.test(mfaCode.replace(/\s/g, "")) && !state.isLoading
-    : username.trim().length > 0 && password.length > 0 && !state.isLoading;
+    : Boolean(username.trim() && password && (!firstAccess || (newPassword && confirmation))) && !state.isLoading;
 
   const handleSignIn = async () => {
-    if (!canSubmit) {
+    if (!canSubmit || submitting.current) {
       return;
     }
 
+    if (firstAccess && !auth.mfaChallenge) {
+      if (newPassword !== confirmation) {
+        setState({ isLoading: false, error: "A confirmação precisa ser igual à nova senha." });
+        return;
+      }
+      if (!passwordPolicy.test(newPassword) || newPassword.length > activationPassword.maxLength) {
+        setState({ isLoading: false, error: "Use de 12 a 128 caracteres, com maiúscula, minúscula, número e símbolo, sem espaços." });
+        return;
+      }
+    }
+
+    submitting.current = true;
     setState({ isLoading: true });
 
+    let activated = false;
     try {
       if (auth.mfaChallenge) {
         await auth.confirmMfaCode(mfaCode);
         setMfaCode("");
+      } else if (firstAccess) {
+        const email = username.trim();
+        await authService.completeFirstAccess({ email, temporaryPassword: password.trim(), password: newPassword });
+        activated = true;
+        setFirstAccess(false);
+        setPassword("");
+        setNewPassword("");
+        setConfirmation("");
+        setIsPasswordVisible(false);
+        await auth.signIn(email, newPassword);
       } else {
         await auth.signIn(username.trim(), password);
         setPassword("");
@@ -114,13 +163,20 @@ export const LoginScreen = () => {
       setState({
         isLoading: false,
         error: getDisplayErrorMessage(caught, {
-          fallback: "Não foi possível entrar agora. Confira seu e-mail e senha e tente novamente."
-        })
+          fallback: firstAccess && !activated
+            ? "Não foi possível concluir o primeiro acesso. Confira os dados do convite e tente novamente."
+            : "Não foi possível entrar agora. Confira seu e-mail e senha e tente novamente."
+        }),
+        message: activated ? "Sua senha foi definida. Entre com a nova senha." : undefined
       });
-    }
+    } finally { submitting.current = false; }
   };
 
   const handleAccessHelp = async () => {
+    if (!env.supportWhatsAppPhone.replace(/\D/g, "")) {
+      setState({ isLoading: false, message: "Entre em contato com a agência pelos canais do seu convite para solicitar acesso ou recuperar sua senha." });
+      return;
+    }
     const url = buildWhatsAppUrl({
       phoneNumber: env.supportWhatsAppPhone,
       message: "Olá, preciso de ajuda para acessar o app Casa Forte."
@@ -138,18 +194,19 @@ export const LoginScreen = () => {
 
   return (
     <ImageBackground resizeMode="cover" source={loginBackground} style={styles.background}>
-      <StatusBar backgroundColor="transparent" barStyle="dark-content" translucent />
+      <StatusBar barStyle="dark-content" />
       <View style={styles.lightVeil} />
-
+      <SafeAreaView style={styles.keyboardView}>
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : "height"}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 18 : 0}
+        keyboardVerticalOffset={0}
         style={styles.keyboardView}
       >
         <ScrollView
           bounces={false}
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
           style={styles.scrollView}
         >
@@ -161,9 +218,9 @@ export const LoginScreen = () => {
           </View>
 
           <View style={styles.copyBlock}>
-            <Text style={styles.title}>Tudo da sua viagem em um so lugar.</Text>
+            <Text style={styles.title}>{firstAccess ? "Vamos ativar sua conta" : "Sua viagem, sempre com você."}</Text>
             <Text style={styles.subtitle}>
-              Organização, segurança e tranquilidade em cada etapa da sua jornada.
+              {firstAccess ? "Use a senha temporária recebida por e-mail para criar sua senha de acesso." : "Organização, segurança e tranquilidade em cada etapa da sua jornada."}
             </Text>
           </View>
 
@@ -173,6 +230,8 @@ export const LoginScreen = () => {
                 <Text style={styles.fieldLabel}>E-mail</Text>
                 <TextInput
                   accessibilityLabel="E-mail"
+                  editable={!state.isLoading}
+                  onSubmitEditing={() => passwordRef.current?.focus()}
                   autoComplete="email"
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -188,28 +247,32 @@ export const LoginScreen = () => {
                   textContentType="emailAddress"
                   value={username}
                 />
-                <Text style={styles.fieldLabel}>Senha</Text>
+                <Text style={styles.fieldLabel}>{firstAccess ? "Senha temporária" : "Senha"}</Text>
                 <View style={styles.passwordInputWrap}>
                   <TextInput
-                    accessibilityLabel="Senha"
+                    accessibilityLabel={firstAccess ? "Senha temporária" : "Senha"}
+                    ref={passwordRef}
+                    editable={!state.isLoading}
                     autoCapitalize="none"
-                    autoComplete="current-password"
+                    autoComplete={firstAccess ? "off" : "current-password"}
+                    autoCorrect={false}
                     onChangeText={(value) => {
                       setPassword(value);
                       setState(initialAsyncState);
                     }}
-                    onSubmitEditing={handleSignIn}
-                    placeholder="Digite sua senha"
+                    onSubmitEditing={firstAccess ? () => newPasswordRef.current?.focus() : handleSignIn}
+                    placeholder={firstAccess ? "Senha do convite" : "Digite sua senha"}
                     placeholderTextColor="rgba(51, 9, 8, 0.46)"
-                    returnKeyType="go"
+                    returnKeyType={firstAccess ? "next" : "go"}
                     secureTextEntry={!isPasswordVisible}
                     style={[styles.input, styles.passwordInput]}
-                    textContentType="password"
+                    textContentType={firstAccess ? "none" : "password"}
                     value={password}
                   />
                   <Pressable
                     accessibilityLabel={isPasswordVisible ? "Ocultar senha" : "Mostrar senha"}
                     accessibilityRole="button"
+                    disabled={state.isLoading}
                     accessibilityState={{ selected: isPasswordVisible }}
                     hitSlop={4}
                     onPress={() => setIsPasswordVisible((visible) => !visible)}
@@ -220,6 +283,45 @@ export const LoginScreen = () => {
                     </Text>
                   </Pressable>
                 </View>
+                {firstAccess ? (
+                  <>
+                    <Text style={styles.fieldLabel}>Nova senha</Text>
+                    <TextInput
+                      accessibilityLabel="Nova senha"
+                      ref={newPasswordRef}
+                      editable={!state.isLoading}
+                      onSubmitEditing={() => confirmationRef.current?.focus()}
+                      autoCapitalize="none"
+                      autoComplete="new-password"
+                      autoCorrect={false}
+                      maxLength={activationPassword.maxLength}
+                      onChangeText={(value) => { setNewPassword(value); setState(initialAsyncState); }}
+                      returnKeyType="next"
+                      secureTextEntry
+                      style={styles.input}
+                      textContentType="newPassword"
+                      value={newPassword}
+                    />
+                    <Text style={styles.fieldLabel}>Confirmar nova senha</Text>
+                    <TextInput
+                      accessibilityLabel="Confirmar nova senha"
+                      ref={confirmationRef}
+                      editable={!state.isLoading}
+                      autoCapitalize="none"
+                      autoComplete="new-password"
+                      autoCorrect={false}
+                      maxLength={activationPassword.maxLength}
+                      onChangeText={(value) => { setConfirmation(value); setState(initialAsyncState); }}
+                      onSubmitEditing={handleSignIn}
+                      returnKeyType="go"
+                      secureTextEntry
+                      style={styles.input}
+                      textContentType="newPassword"
+                      value={confirmation}
+                    />
+                    <Text style={styles.feedbackText}>Use de 12 a 128 caracteres, com maiúscula, minúscula, número e símbolo, sem espaços.</Text>
+                  </>
+                ) : null}
               </View>
             ) : null}
 
@@ -237,6 +339,7 @@ export const LoginScreen = () => {
                 ) : null}
                 <TextInput
                   accessibilityLabel="Código do aplicativo autenticador"
+                  editable={!state.isLoading}
                   autoCapitalize="none"
                   autoCorrect={false}
                   keyboardType="number-pad"
@@ -274,13 +377,29 @@ export const LoginScreen = () => {
                   ? "Validando..."
                   : auth.mfaChallenge
                     ? "Confirmar código"
-                    : "Entrar"
+                    : firstAccess ? "Ativar e entrar" : "Entrar"
               }
               onPress={handleSignIn}
             />
+            {!auth.mfaChallenge ? (
+              <AuthButton
+                disabled={state.isLoading}
+                label={firstAccess ? "Voltar para entrar" : "Primeiro acesso"}
+                variant="secondary"
+                onPress={() => {
+                  setFirstAccess((current) => !current);
+                  setPassword("");
+                  setNewPassword("");
+                  setConfirmation("");
+                  setIsPasswordVisible(false);
+                  setState(initialAsyncState);
+                }}
+              />
+            ) : null}
             <Pressable
               accessibilityLabel="Ajuda para solicitar acesso ou recuperar a senha"
               accessibilityRole="button"
+              disabled={state.isLoading}
               hitSlop={4}
               onPress={() => {
                 void handleAccessHelp();
@@ -291,98 +410,53 @@ export const LoginScreen = () => {
                 Precisa de acesso ou esqueceu a senha? Fale com a equipe
               </Text>
             </Pressable>
+            {/^https:\/\//i.test(env.privacyPolicyUrl) ? (
+              <Pressable
+                accessibilityRole="link"
+                onPress={() => {
+                  void Linking.openURL(env.privacyPolicyUrl).catch(() => {
+                    setState((current) => ({ ...current, message: "Não foi possível abrir a política de privacidade. Tente novamente." }));
+                  });
+                }}
+                style={styles.privacyLink}
+              >
+                <Text style={styles.accessHelpText}>Política de privacidade</Text>
+              </Pressable>
+            ) : null}
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+      </SafeAreaView>
     </ImageBackground>
   );
 };
 
 const styles = StyleSheet.create({
+  privacyLink: {
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center"
+  },
   background: {
     flex: 1
   },
-  lightVeil: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(255, 248, 239, 0.36)"
-  },
+  lightVeil: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(255,248,239,0.82)" },
   keyboardView: {
     flex: 1
   },
   scrollView: {
     flex: 1
   },
-  scrollContent: {
-    alignItems: "center",
-    flexGrow: 1,
-    justifyContent: "space-between",
-    minHeight: "100%",
-    paddingBottom: 28,
-    paddingHorizontal: 28,
-    paddingTop: 34
-  },
-  brandBlock: {
-    alignItems: "center",
-    width: "100%"
-  },
-  brandSymbol: {
-    height: 64,
-    width: 86
-  },
-  brandKicker: {
-    color: colors.wine,
-    fontSize: 11,
-    fontWeight: "600",
-    lineHeight: 16,
-    marginTop: 6
-  },
-  brandName: {
-    color: colors.wine,
-    fontSize: 27,
-    fontWeight: "600",
-    lineHeight: 33,
-    textAlign: "center"
-  },
-  brandSuffix: {
-    color: colors.wine,
-    fontSize: 14,
-    fontWeight: "500",
-    lineHeight: 20,
-    textAlign: "center"
-  },
-  copyBlock: {
-    alignItems: "center",
-    marginBottom: 16,
-    width: "100%"
-  },
-  title: {
-    color: colors.wine,
-    fontSize: 26,
-    fontWeight: "800",
-    lineHeight: 33,
-    maxWidth: 310,
-    textAlign: "center"
-  },
-  subtitle: {
-    color: colors.wine,
-    fontSize: 14,
-    fontWeight: "500",
-    lineHeight: 21,
-    marginTop: 12,
-    maxWidth: 290,
-    textAlign: "center"
-  },
-  bottomBlock: {
-    alignSelf: "center",
-    backgroundColor: "rgba(255, 252, 247, 0.9)",
-    borderColor: "rgba(228, 217, 207, 0.92)",
-    borderRadius: 22,
-    borderWidth: 1,
-    gap: 10,
-    maxWidth: 390,
-    padding: 18,
-    width: "100%"
-  },
+  scrollContent: { alignItems: "center", flexGrow: 1, justifyContent: "center", gap: 20, paddingBottom: 24, paddingHorizontal: 20, paddingTop: 20, width: "100%", maxWidth: 500, alignSelf: "center" },
+  brandBlock: { alignItems: "center", width: "100%", gap: 2 },
+  brandSymbol: { height: 44, width: 62 },
+  brandKicker: { color: colors.wine, fontSize: 10, fontWeight: "600", lineHeight: 15, marginTop: 4 },
+  brandName: { color: colors.wine, fontSize: 22, fontWeight: "700", lineHeight: 28, textAlign: "center" },
+  brandSuffix: { color: colors.wine, fontSize: 11, fontWeight: "500", letterSpacing: 2, lineHeight: 16, textAlign: "center" },
+  copyBlock: { alignItems: "center", width: "100%", gap: 8 },
+  title: { color: colors.wine, fontSize: 23, fontWeight: "700", lineHeight: 31, maxWidth: 350, textAlign: "center" },
+  subtitle: { color: "#635750", fontSize: 13, lineHeight: 21, maxWidth: 350, textAlign: "center" },
+  bottomBlock: { alignSelf: "center", backgroundColor: "#FFFFFF", borderColor: "#EAE4DD", borderRadius: 18, borderWidth: 1, gap: 12, padding: 18, width: "100%" },
   credentialsBlock: {
     gap: 8
   },
@@ -427,23 +501,8 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     lineHeight: 19
   },
-  input: {
-    backgroundColor: colors.white,
-    borderColor: "rgba(53, 27, 26, 0.18)",
-    borderRadius: 16,
-    borderWidth: 1,
-    color: colors.wine,
-    fontSize: 15,
-    minHeight: 52,
-    paddingHorizontal: 18
-  },
-  feedbackText: {
-    color: colors.wine,
-    fontSize: 13,
-    fontWeight: "600",
-    lineHeight: 19,
-    textAlign: "center"
-  },
+  input: { backgroundColor: "#FAF8F4", borderColor: "#E3DBD2", borderRadius: 12, borderWidth: 1, color: colors.wine, fontSize: 14, lineHeight: 21, minHeight: 48, paddingHorizontal: 14, paddingVertical: 10 },
+  feedbackText: { color: "#635750", fontSize: 12, lineHeight: 19, textAlign: "center" },
   feedbackError: {
     backgroundColor: "rgba(255, 255, 255, 0.84)",
     borderColor: "rgba(146, 59, 53, 0.38)",
@@ -456,23 +515,12 @@ const styles = StyleSheet.create({
     padding: 12,
     textAlign: "center"
   },
-  authButton: {
-    alignItems: "center",
-    borderRadius: 16,
-    borderWidth: 1,
-    justifyContent: "center",
-    minHeight: 52,
-    paddingHorizontal: 18,
-    width: "100%"
-  },
+  authButton: { alignItems: "center", borderRadius: 12, borderWidth: 1, justifyContent: "center", minHeight: 48, paddingHorizontal: 16, paddingVertical: 12, width: "100%" },
   primaryButton: {
     backgroundColor: colors.burgundy,
     borderColor: "rgba(187, 163, 116, 0.72)"
   },
-  secondaryButton: {
-    backgroundColor: "rgba(255, 255, 255, 0.08)",
-    borderColor: colors.gold
-  },
+  secondaryButton: { backgroundColor: "#FFFFFF", borderColor: "#E3DBD2" },
   pressedButton: {
     opacity: 0.84,
     transform: [{ scale: 0.99 }]
@@ -480,12 +528,7 @@ const styles = StyleSheet.create({
   disabledButton: {
     opacity: 0.48
   },
-  authButtonText: {
-    color: colors.white,
-    fontSize: 15,
-    fontWeight: "900",
-    lineHeight: 20
-  },
+  authButtonText: { color: colors.white, fontSize: 14, fontWeight: "700", lineHeight: 21 },
   loadingButtonContent: {
     alignItems: "center",
     flexDirection: "row",
@@ -498,16 +541,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4
   },
-  accessHelpText: {
-    color: colors.wine,
-    fontSize: 13,
-    fontWeight: "600",
-    lineHeight: 19,
-    textAlign: "center",
-    textDecorationLine: "underline"
-  },
-  secondaryButtonText: {
-    color: colors.white,
-    fontWeight: "800"
-  }
+  accessHelpText: { color: colors.burgundy, fontSize: 12, fontWeight: "500", lineHeight: 20, textAlign: "center" },
+  secondaryButtonText: { color: colors.burgundy, fontWeight: "600" },
 });

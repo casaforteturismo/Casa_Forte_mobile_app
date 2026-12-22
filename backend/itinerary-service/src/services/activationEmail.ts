@@ -2,7 +2,7 @@ import nodemailer from "nodemailer";
 import { z } from "zod";
 import { HttpError } from "../shared/http.js";
 
-export type ActivationEmail = { email: string; name: string; activationUrl: string; expiresAt: number };
+export type ActivationEmail = { email: string; name: string; activationUrl: string; temporaryPassword: string };
 
 const unavailable = () => new HttpError(503, "Nao foi possivel enviar o convite de acesso. Verifique a configuracao do servico de e-mail e tente novamente.");
 const smtpSchema = z.object({
@@ -13,6 +13,23 @@ const smtpSchema = z.object({
   SMTP_PASSWORD: z.string().min(1),
   MAIL_FROM: z.string().trim().email().max(254)
 });
+
+const installationLinks = () => {
+  const readLink = (value: string | undefined, platform: string) => {
+    if (!value?.trim()) return undefined;
+    try {
+      const url = new URL(value.trim());
+      if (url.protocol !== "https:" || url.username || url.password) throw new Error();
+      return `${platform}: ${url.href}`;
+    } catch {
+      throw new HttpError(503, `Configure um link HTTPS válido para o app ${platform}.`);
+    }
+  };
+  return [
+    readLink(process.env.CLIENT_IOS_APP_URL, "iPhone e iPad (iOS)"),
+    readLink(process.env.CLIENT_ANDROID_APP_URL, "Android")
+  ].filter(Boolean);
+};
 
 const smtpConfiguration = async () => {
   try {
@@ -33,10 +50,12 @@ const smtpConfiguration = async () => {
 };
 
 export const assertActivationEmailConfigured = async (): Promise<void> => {
+  installationLinks();
   await smtpConfiguration();
 };
 
 export const sendActivationEmail = async (input: ActivationEmail): Promise<void> => {
+  const links = installationLinks();
   try {
     const config = await smtpConfiguration();
     const transport = nodemailer.createTransport({
@@ -58,12 +77,17 @@ export const sendActivationEmail = async (input: ActivationEmail): Promise<void>
       const result = await transport.sendMail({
         from: config.MAIL_FROM,
         to: { address: input.email, name: input.name },
-        subject: "Defina sua senha - Casa Forte Turismo",
-        text: `Ola, ${input.name}!\n\nSeu acesso ao portal Casa Forte Turismo foi cadastrado.\n` +
-          `Defina sua propria senha pelo link abaixo:\n\n${input.activationUrl}\n\n` +
-          `O link e valido por 24 horas e pode ser utilizado uma unica vez.\n` +
-          `Depois, use seu e-mail e a senha escolhida no portal ou no aplicativo.\n` +
-          `Se voce nao esperava este convite, ignore esta mensagem.\n\nCasa Forte Turismo`
+        subject: "Seu primeiro acesso - Casa Forte Turismo",
+        text: [
+          `Olá, ${input.name}!`,
+          ...(links.length ? [`Instale o app Casa Forte Travel:\n${links.join("\n")}`] : []),
+          `E-mail: ${input.email}\nSenha temporária: ${input.temporaryPassword}`,
+          "Se já tem o app, toque em Primeiro acesso. Informe os dados acima e escolha a sua nova senha.",
+          `Você também pode definir sua senha pelo navegador:\n${input.activationUrl}`,
+          "O convite vale por 24 horas e só pode ser usado uma vez.",
+          "Se você não esperava este convite, ignore esta mensagem.",
+          "Casa Forte Turismo"
+        ].join("\n\n")
       });
       if (result.rejected?.length || !result.accepted?.some((value) =>
         value.toLowerCase() === input.email.toLowerCase()

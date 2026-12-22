@@ -1,5 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
-import { authService, getSignInStepMessage } from "@services/auth/authService";
+import { authService, ClientOnlyAccessError, getSignInStepMessage, type MobileAuthRole } from "@services/auth/authService";
+import { offlineTravel } from "@features/trips/offlineTravel";
+import { env } from "@config/env";
 
 export type MfaChallenge = {
   type: "totp";
@@ -7,13 +9,14 @@ export type MfaChallenge = {
   sharedSecret?: string;
 };
 
-export type AuthRole = "ADMIN" | "SELLER" | "CLIENT";
+export type AuthRole = MobileAuthRole;
 
 type AuthContextValue = {
   isLoading: boolean;
   isAuthenticated: boolean;
   role?: AuthRole;
   username?: string;
+  userId?: string;
   mfaChallenge: MfaChallenge | null;
   signIn: (username: string, password: string) => Promise<void>;
   confirmMfaCode: (code: string) => Promise<void>;
@@ -23,20 +26,50 @@ type AuthContextValue = {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
+  return env.demoMode ? <DemoAuthProvider>{children}</DemoAuthProvider> : <LiveAuthProvider>{children}</LiveAuthProvider>;
+};
+
+const DemoAuthProvider = ({ children }: { children: React.ReactNode }) => {
+  const [signedIn, setSignedIn] = useState(true);
+  const value: AuthContextValue = {
+    isLoading: false,
+    isAuthenticated: signedIn,
+    role: "CLIENT",
+    username: "Marina · Teste",
+    userId: "demo-client",
+    mfaChallenge: null,
+    async signIn() { setSignedIn(true); },
+    async confirmMfaCode() {},
+    async signOut() {
+      await offlineTravel.clear("demo-client").catch(() => {});
+      setSignedIn(false);
+    }
+  };
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+};
+
+const LiveAuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [isLoading, setIsLoading] = useState(true);
   const [username, setUsername] = useState<string | undefined>();
+  const [userId, setUserId] = useState<string | undefined>();
   const [role, setRole] = useState<AuthRole | undefined>();
   const [mfaChallenge, setMfaChallenge] = useState<MfaChallenge | null>(null);
+  const clearBlockedChallenge = (error: unknown): never => {
+    if (error instanceof ClientOnlyAccessError) setMfaChallenge(null);
+    throw error;
+  };
 
   useEffect(() => {
     authService
       .getCurrentUser()
       .then((user) => {
         setUsername(user.username);
+        setUserId(user.userId);
         setRole(user.role);
       })
       .catch(() => {
         setUsername(undefined);
+        setUserId(undefined);
         setRole(undefined);
       })
       .finally(() => setIsLoading(false));
@@ -48,14 +81,16 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       isAuthenticated: Boolean(username),
       role,
       username,
+      userId,
       mfaChallenge,
       async signIn(login, password) {
-        const output = await authService.signIn({ username: login, password });
+        const output = await authService.signIn({ username: login, password }).catch(clearBlockedChallenge);
 
         if (output.isSignedIn) {
           const user = await authService.getCurrentUser();
           setMfaChallenge(null);
           setUsername(user.username);
+          setUserId(user.userId);
           setRole(user.role);
           return;
         }
@@ -79,7 +114,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         throw new Error(getSignInStepMessage(step.signInStep));
       },
       async confirmMfaCode(code) {
-        const output = await authService.confirmMfaCode(code);
+        const output = await authService.confirmMfaCode(code).catch(clearBlockedChallenge);
 
         if (!output.isSignedIn) {
           const step = output.nextStep;
@@ -101,16 +136,20 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         const user = await authService.getCurrentUser();
         setMfaChallenge(null);
         setUsername(user.username);
+        setUserId(user.userId);
         setRole(user.role);
       },
       async signOut() {
-        await authService.signOut();
-        setMfaChallenge(null);
-        setUsername(undefined);
-        setRole(undefined);
+        setIsLoading(true);
+        try {
+          if (userId) await offlineTravel.clear(userId).catch(() => {});
+          await authService.signOut();
+        } finally {
+          setMfaChallenge(null); setUsername(undefined); setUserId(undefined); setRole(undefined); setIsLoading(false);
+        }
       }
     }),
-    [isLoading, mfaChallenge, role, username]
+    [isLoading, mfaChallenge, role, username, userId]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

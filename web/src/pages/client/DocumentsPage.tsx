@@ -16,7 +16,7 @@ export default function ClientDocuments() {
   const [search, setSearch] = useState("");
 
   const clientTrips = trips.filter(
-    (trip) => trip.clientId === auth?.clientId && isClientVisibleTrip(trip)
+    (trip) => (Boolean(auth?.accessToken) || trip.clientId === auth?.clientId) && isClientVisibleTrip(trip)
   );
   const tripIds = clientTrips.map((trip) => trip.tripId);
   const documents = portalDocuments.filter((doc) => {

@@ -1,28 +1,44 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { createReadStream, existsSync } from "node:fs";
+import { copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
+import { inferDestinationImageKey } from "./domain/destinationImageKey.js";
+import { reconcileTripUpdate } from "./office/tripConsistency.js";
 import {
   parseTravelDetails,
   travelDocumentTypeSchema,
   type FlightSegment,
   type TravelDocumentType
 } from "./domain/travelDetails.js";
-import { touristDestinationsSchema, type TouristDestination } from "./domain/touristDestinations.js";
+import { touristDestinationsSchema, validateTouristCoordinates, type TouristDestination } from "./domain/touristDestinations.js";
+import { nextTripUpdateTime, parseTripRoute, tripEditConflict, type TripRouteLeg } from "./domain/tripRoute.js";
+import { validateTripPeriod } from "./domain/tripDates.js";
 import {
   decodeLocalUserCursor,
   encodeLocalUserCursor,
   parseUserListQuery
 } from "./domain/userListing.js";
 import {
-  activationUrl, createActivationToken, hashActivationToken, invalidActivationMessage,
+  activationUrl, createActivationToken, hashActivationToken, invalidActivationMessage, invalidFirstAccess,
   parseClientActivation, parseClientInvitation
 } from "./domain/clientActivation.js";
 import { assertActivationEmailConfigured, sendActivationEmail } from "./services/activationEmail.js";
+import { hasClientProfile, parseClientProfileUpdate, profileConflict } from "./domain/clientProfile.js";
+import type { ClientProfileState } from "./contracts/clientActivation.js";
+import { HttpError } from "./shared/http.js";
+import type { CrmState } from "./contracts/crm.js";
+import { assertCrmActor, crmSnapshot, createCrmOpportunity, createCrmTask, emptyCrmState, updateCrmOpportunity, updateCrmTask } from "./domain/crm.js";
+import type { OfficeState } from "./contracts/office.js";
+import { emptyOfficeState, officeSnapshot, publicAgency, canReadTrip } from "./office/common.js";
+import { applyOfficeCommand } from "./office/index.js";
+import { canReadDocument, travelerExperience, saveTravelerChecklist } from "./office/operations.js";
+import { publicAction, respondAsTraveler } from "./office/relationship.js";
+import { runOfficeAutomations } from "./office/automations.js";
+import { createPostgresStore, type Snapshot, type FileChange } from "./storage/postgres.js";
 
 type Role = "CLIENT" | "SELLER" | "ADMIN";
 type Mode = "client" | "seller" | "admin";
@@ -40,6 +56,7 @@ type LocalUser = {
   passwordSetupRequired?: boolean;
   activationTokenHash?: string;
   activationExpiresAt?: number;
+  clientProfile?: ClientProfileState;
   active: boolean;
   createdAt: string;
 };
@@ -54,7 +71,9 @@ type LocalTrip = {
   tripId: string;
   title: string;
   destination: string;
+  origin?: string;
   touristDestinations?: TouristDestination[];
+  routeLegs?: TripRouteLeg[];
   destinationImageKey?: string;
   imageKey?: string;
   imageUrl?: string;
@@ -99,6 +118,7 @@ type LocalTrip = {
   endDate: string;
   status: TripStatus;
   clientId: string;
+  buyerContactId?: string;
   clientName?: string;
   sellerId?: string;
   createdAt: string;
@@ -117,6 +137,8 @@ type LocalDocument = {
   createdAt: string;
   updatedAt: string;
   createdByUserId: string;
+  audience?: "TRIP" | "PARTICIPANTS";
+  participantIds?: string[];
 };
 
 type LocalUpload = {
@@ -176,6 +198,8 @@ type LocalDb = {
   uploads: LocalUpload[];
   downloads: LocalDownload[];
   itineraries: LocalItinerary[];
+  crm: CrmState;
+  office: OfficeState;
 };
 
 type AuthenticatedRequest = {
@@ -183,10 +207,21 @@ type AuthenticatedRequest = {
   user: LocalUser;
 };
 
-const port = Number(process.env.LOCAL_API_PORT ?? 3333);
-const host = process.env.LOCAL_API_HOST ?? "127.0.0.1";
+const hostingMode = process.env.APP_HOSTING_MODE === "render";
+if (process.env.APP_HOSTING_MODE && !["local", "render"].includes(process.env.APP_HOSTING_MODE)) {
+  throw new Error("APP_HOSTING_MODE must be either 'local' or 'render'.");
+}
+const port = Number(hostingMode ? process.env.PORT ?? process.env.LOCAL_API_PORT ?? 3333 : process.env.LOCAL_API_PORT ?? 3333);
+const host = hostingMode ? "0.0.0.0" : process.env.LOCAL_API_HOST ?? "127.0.0.1";
 const dataDir = resolve(process.env.LOCAL_DATA_DIR ?? join(process.cwd(), "..", "local-data"));
 const dbPath = join(dataDir, "db.json");
+const databaseUrl = process.env.DATABASE_URL?.trim();
+if (process.env.DATABASE_URL !== undefined && !databaseUrl) {
+  throw new Error("DATABASE_URL is empty. Configure the Neon connection string or remove the variable to use local storage.");
+}
+const postgres = databaseUrl ? createPostgresStore(databaseUrl) : undefined;
+const postgresSnapshots = new WeakMap<LocalDb, Snapshot<LocalDb>>();
+const pendingFiles = new WeakMap<LocalDb, FileChange[]>();
 const uploadsDir = join(dataDir, "uploads");
 const webDistDir = resolve(process.env.LOCAL_WEB_DIR ?? join(process.cwd(), "..", "..", "web", "dist"));
 const sessionTtlMs = 7 * 24 * 60 * 60 * 1000;
@@ -244,7 +279,9 @@ const createDocumentUploadSchema = z.object({
   documentType: z.enum(["FLIGHT", "HOTEL", "TRANSFER", "INSURANCE", "ITINERARY", "CRUISE", "TICKET", "OTHER"]).default("OTHER"),
   contentType: z.literal("application/pdf"),
   sizeBytes: z.number().int().min(1).max(maxPdfSizeBytes),
-  status: z.enum(["PENDING_UPLOAD", "AVAILABLE"]).default("PENDING_UPLOAD")
+  status: z.enum(["PENDING_UPLOAD", "AVAILABLE"]).default("PENDING_UPLOAD"),
+  audience: z.enum(["TRIP", "PARTICIPANTS"]).default("TRIP"),
+  participantIds: z.array(z.string().min(1).max(100)).max(200).default([])
 });
 
 const updateDocumentStatusSchema = z.object({
@@ -264,7 +301,7 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
   throw new Error("LOCAL_API_PORT must be an integer between 0 and 65535.");
 }
 
-if (!new Set(["127.0.0.1", "::1", "localhost"]).has(host)) {
+if (!hostingMode && !new Set(["127.0.0.1", "::1", "localhost"]).has(host)) {
   throw new Error(
     "The local API can only bind to loopback. Use a TLS reverse proxy on this machine for remote access."
   );
@@ -298,7 +335,7 @@ if (configuredPublicBaseUrl) {
 }
 
 const corsOriginValues = process.env.LOCAL_CORS_ORIGINS === undefined
-  ? ["http://localhost:5173", "http://127.0.0.1:5173"]
+  ? hostingMode ? [] : ["http://localhost:5173", "http://127.0.0.1:5173"]
   : process.env.LOCAL_CORS_ORIGINS.split(",").map((origin) => origin.trim()).filter(Boolean);
 if (corsOriginValues.includes("*")) {
   throw new Error("LOCAL_CORS_ORIGINS must list explicit origins; wildcard '*' is not allowed.");
@@ -383,7 +420,9 @@ const buildSeedDb = (): LocalDb => ({
   documents: [],
   uploads: [],
   downloads: [],
-  itineraries: []
+  itineraries: [],
+  crm: emptyCrmState(),
+  office: emptyOfficeState()
 });
 
 const hashSessionToken = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -407,7 +446,9 @@ const normalizeDb = (raw: string): LocalDb => {
     documents: parsed.documents ?? [],
     uploads: parsed.uploads ?? [],
     downloads: parsed.downloads ?? [],
-    itineraries: parsed.itineraries ?? []
+    itineraries: parsed.itineraries ?? [],
+    crm: parsed.crm ?? emptyCrmState(),
+    office: parsed.office ?? emptyOfficeState()
   };
 };
 
@@ -455,6 +496,18 @@ const prepareInitialAdmin = (db: LocalDb) => {
 };
 
 const initializeStorage = async () => {
+  if (postgres) {
+    await postgres.migrate();
+    if (existsSync(dbPath) && !await postgres.hasState()) {
+      throw new Error("Local data exists. Run npm run db:import-local before starting with Neon to preserve users, trips and PDFs.");
+    }
+    await postgres.initialize(buildSeedDb(), (raw) => {
+      const db = normalizeDb(JSON.stringify(raw));
+      prepareInitialAdmin(db);
+      return db;
+    });
+    return;
+  }
   await mkdir(dataDir, { recursive: true });
   await mkdir(uploadsDir, { recursive: true });
 
@@ -481,15 +534,56 @@ const ensureStorage = async () => {
 
 const readDb = async (): Promise<LocalDb> => {
   await ensureStorage();
+  if (postgres) {
+    const snapshot = await postgres.read<LocalDb>();
+    const db = normalizeDb(JSON.stringify(snapshot.data));
+    snapshot.data = db;
+    postgresSnapshots.set(db, snapshot);
+    return db;
+  }
   const raw = await readFile(dbPath, "utf8");
   return normalizeDb(raw);
 };
 
+let lastDatabaseBackup = "";
 const writeDb = async (db: LocalDb) => {
+  if (postgres) {
+    const snapshot = postgresSnapshots.get(db);
+    if (!snapshot) throw new Error("Cannot save PostgreSQL state without its revision.");
+    await postgres.save(snapshot, pendingFiles.get(db));
+    pendingFiles.delete(db);
+    return;
+  }
   await mkdir(dirname(dbPath), { recursive: true });
+  const backupDay = new Date().toISOString().slice(0, 10);
+  if (lastDatabaseBackup !== backupDay && existsSync(dbPath)) {
+    const backupDir = join(dataDir, "backups");
+    await mkdir(backupDir, { recursive: true });
+    try { await copyFile(dbPath, join(backupDir, `db-${backupDay}.json`), fsConstants.COPYFILE_EXCL); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    lastDatabaseBackup = backupDay;
+  }
   const tmpPath = `${dbPath}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(tmpPath, JSON.stringify(db, null, 2), { flag: "wx", mode: 0o600 });
-  await rename(tmpPath, dbPath);
+  // Windows scanners can briefly hold the destination after a read/backup.
+  // Keep atomic replacement and retry only transient sharing violations.
+  for (let attempt = 0; ; attempt += 1) {
+    try { await rename(tmpPath, dbPath); break; }
+    catch (error) {
+      if (attempt >= 7 || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+};
+
+const documentContent = async (document: LocalDocument): Promise<Buffer | undefined> => {
+  if (postgres) return postgres.readFile(document.documentId);
+  if (!document.localPath) return undefined;
+  try { return await readFile(document.localPath); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
 };
 
 export const readBodyBuffer = async (request: IncomingMessage, maxBytes: number) =>
@@ -619,25 +713,7 @@ const canAccessTrip = (user: LocalUser, trip: LocalTrip) => {
 const canManageTrip = (user: LocalUser, trip: LocalTrip) =>
   user.role === "ADMIN" || (user.role === "SELLER" && trip.sellerId === user.userId);
 
-const inferImageKey = (trip: { destination?: string; title?: string }) => {
-  const text = `${trip.destination ?? ""} ${trip.title ?? ""}`
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
-  const rules: Array<{ key: string; terms: string[] }> = [
-    { key: "lisbon", terms: ["lisboa", "lisbon", "portugal"] },
-    { key: "rio-de-janeiro", terms: ["rio de janeiro", "rio -"] },
-    { key: "gramado", terms: ["gramado", "serra gaucha"] },
-    { key: "buenos-aires", terms: ["buenos aires", "argentina"] },
-    { key: "rome", terms: ["roma", "rome", "italia", "italy"] },
-    { key: "santiago", terms: ["santiago", "chile"] },
-    { key: "paris", terms: ["paris", "franca", "france"] },
-    { key: "cancun", terms: ["cancun", "mexico", "caribe"] },
-    { key: "orlando", terms: ["orlando", "estados unidos", "florida", "usa"] }
-  ];
-
-  return rules.find((rule) => rule.terms.some((term) => text.includes(term)))?.key ?? "lisbon";
-};
+const inferImageKey = (trip: { destination?: string; title?: string }) => inferDestinationImageKey(trip) ?? "lisbon";
 
 const getBaseUrl = () => {
   if (configuredPublicBaseUrl) {
@@ -750,12 +826,15 @@ const handleCreateUser = async (request: IncomingMessage, response: ServerRespon
     const url = activationUrl(invitation.token);
     await assertActivationEmailConfigured();
     await sendActivationEmail({
-      email: payload.email, name: payload.name, activationUrl: url, expiresAt: invitation.expiresAt
+      email: payload.email, name: payload.name, activationUrl: url, temporaryPassword: invitation.token
     });
     const user: LocalUser = {
       userId: randomUUID(), mode: "client", role: "CLIENT", username: payload.name,
       email: payload.email, active: true, passwordSetupRequired: true,
       activationTokenHash: invitation.tokenHash, activationExpiresAt: invitation.expiresAt,
+      clientProfile: hasClientProfile(payload.profile)
+        ? { profile: payload.profile, version: 1 }
+        : undefined,
       createdAt: new Date().toISOString()
     };
     db.users.push(user);
@@ -823,7 +902,7 @@ const handleResendActivation = async (
   const invitation = createActivationToken();
   const url = activationUrl(invitation.token);
   await assertActivationEmailConfigured();
-  await sendActivationEmail({ email: user.email, name: user.username, activationUrl: url, expiresAt: invitation.expiresAt });
+  await sendActivationEmail({ email: user.email, name: user.username, activationUrl: url, temporaryPassword: invitation.token });
   user.activationTokenHash = invitation.tokenHash;
   user.activationExpiresAt = invitation.expiresAt;
   await writeDb(db);
@@ -846,12 +925,13 @@ const handleActivateClient = async (request: IncomingMessage, response: ServerRe
   attempt.count += 1;
   activationAttempts.set(ip, attempt);
   const payload = parseClientActivation(await readJsonBody<unknown>(request));
-  const tokenHash = hashActivationToken(payload.token);
+  const tokenHash = hashActivationToken("token" in payload ? payload.token : payload.temporaryPassword);
   const user = db.users.find((candidate) => candidate.role === "CLIENT" && candidate.active &&
     candidate.passwordSetupRequired && candidate.activationTokenHash === tokenHash &&
+    (!("email" in payload) || candidate.email === payload.email) &&
     (candidate.activationExpiresAt ?? 0) > now);
   if (!user) {
-    sendError(response, 400, invalidActivationMessage);
+    sendError(response, 400, "email" in payload ? invalidFirstAccess : invalidActivationMessage);
     return;
   }
   const password = hashPassword(payload.password);
@@ -885,9 +965,30 @@ const handleListUsers = (request: IncomingMessage, response: ServerResponse, db:
   });
 };
 
+const handleClientProfile = async (
+  request: IncomingMessage, response: ServerResponse, db: LocalDb, userId: string
+) => {
+  const { user: actor } = requireAuth(request, db);
+  requireRole(actor, "ADMIN");
+  response.setHeader("cache-control", "no-store");
+  const user = db.users.find((candidate) => candidate.userId === userId && candidate.role === "CLIENT");
+  if (!user) throw new HttpError(404, "Cliente não encontrado.");
+
+  const current = user.clientProfile ?? { profile: {}, version: 0 };
+  if (request.method === "GET") {
+    sendJson(response, 200, current);
+    return;
+  }
+  const next = parseClientProfileUpdate(await readJsonBody<unknown>(request));
+  if (next.version !== current.version) throw profileConflict();
+  user.clientProfile = { profile: next.profile, version: current.version + 1 };
+  await writeDb(db);
+  sendJson(response, 200, user.clientProfile);
+};
+
 const handleListTrips = (request: IncomingMessage, response: ServerResponse, db: LocalDb) => {
   const auth = requireAuth(request, db);
-  const trips = db.trips.filter((trip) => canAccessTrip(auth.user, trip));
+  const trips = db.trips.filter((trip) => canReadTrip(db, auth.user, trip));
 
   sendJson(response, 200, { trips });
 };
@@ -900,7 +1001,15 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
     return;
   }
 
-  const body = await readJsonBody<Partial<LocalTrip>>(request);
+  const input = await readJsonBody<Partial<LocalTrip> & { expectedUpdatedAt?: string }>(request);
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new HttpError(400, "Informe os dados da viagem.");
+  }
+  const identity = z.object({ tripId: z.string().min(1).max(100).optional(), title: z.string().max(180).optional(), destination: z.string().max(180), clientId: z.string().max(100).optional(), buyerContactId: z.string().max(100).optional(), clientName: z.string().max(160).optional(), sellerId: z.string().min(1).max(100).optional(), startDate: z.string(), endDate: z.string(), status: z.enum(["DRAFT", "CONFIRMED", "IN_PROGRESS", "COMPLETED", "CANCELLED", "BLOCKED"]).optional(), expectedUpdatedAt: z.string().optional() }).safeParse(input);
+  if (!identity.success) throw new HttpError(400, "Confira o destino, as datas, o cliente e a situação da viagem.");
+  const { expectedUpdatedAt, routeLegs: requestedRoute, ...body } = input;
+  const originResult = z.string().trim().min(1).max(180).optional().safeParse(body.origin);
+  if (!originResult.success) throw new HttpError(400, "Informe um local de partida válido, com até 180 caracteres.");
   const touristDestinationsResult =
     body.touristDestinations === undefined
       ? undefined
@@ -918,15 +1027,20 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
   const endDate = body.endDate?.trim();
   const status = body.status ?? "DRAFT";
 
-  if (!destination || !title || !clientId || !startDate || !endDate) {
+  const contact = body.buyerContactId ? db.crm.contacts.find((contact) => contact.contactId === body.buyerContactId && (auth.user.role === "ADMIN" || db.crm.opportunities.some((opportunity) => opportunity.contactId === contact.contactId && opportunity.ownerId === auth.user.userId))) : undefined;
+  if (body.buyerContactId && !contact) throw new HttpError(400, "Contato comprador indisponível para esta carteira.");
+  if (contact?.clientId && clientId && clientId !== contact.clientId) throw new HttpError(400, "O comprador e o cliente do portal devem corresponder.");
+  if (!destination || !title || (!clientId && !contact) || !startDate || !endDate) {
     sendError(response, 400, "Informe destino, titulo, cliente, inicio e fim");
     return;
   }
 
   const tripId = body.tripId || randomUUID();
+  validateTripPeriod(startDate, endDate);
   const existingIndex = db.trips.findIndex((trip) => trip.tripId === tripId);
   const existingTrip = existingIndex >= 0 ? db.trips[existingIndex] : undefined;
 
+  if (body.tripId && !existingTrip) throw new HttpError(404, "Viagem não encontrada.");
   if (existingTrip && !canManageTrip(auth.user, existingTrip)) {
     sendError(response, 403, "Usuario nao pode alterar esta viagem");
     return;
@@ -940,13 +1054,26 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
   if (
     auth.user.role === "SELLER" &&
     !existingTrip &&
+    !contact &&
     !db.trips.some((trip) => trip.sellerId === auth.user.userId && trip.clientId === clientId)
   ) {
     sendError(response, 403, "Vendedor so pode criar viagens para clientes da propria carteira");
     return;
   }
 
-  const now = new Date().toISOString();
+  if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== existingTrip?.updatedAt) {
+    throw tripEditConflict();
+  }
+  const previousRoute = existingTrip?.routeLegs ?? [];
+  const periodChanged = existingTrip && (existingTrip.startDate !== startDate || existingTrip.endDate !== endDate);
+  const routeLegs = requestedRoute !== undefined || periodChanged
+    ? parseTripRoute(requestedRoute === undefined ? previousRoute : requestedRoute, startDate, endDate, previousRoute)
+    : previousRoute;
+  if (auth.user.role === "ADMIN" && touristDestinationsResult?.data) {
+    validateTouristCoordinates(touristDestinationsResult.data, existingTrip?.touristDestinations);
+  }
+
+  const now = nextTripUpdateTime(existingTrip?.updatedAt);
   const imageKey = body.destinationImageKey ?? body.imageKey ?? existingTrip?.imageKey ?? inferImageKey({ destination, title });
   const sellerId = auth.user.role === "SELLER" ? auth.user.userId : body.sellerId ?? existingTrip?.sellerId;
   const trip: LocalTrip = {
@@ -955,6 +1082,8 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
     tripId,
     title,
     destination,
+    origin: originResult.data ?? existingTrip?.origin,
+    routeLegs,
     touristDestinations:
       auth.user.role === "ADMIN"
         ? touristDestinationsResult?.data ?? existingTrip?.touristDestinations ?? []
@@ -964,13 +1093,14 @@ const handleUpsertTrip = async (request: IncomingMessage, response: ServerRespon
     startDate,
     endDate,
     status,
-    clientId,
+    clientId: clientId || contact?.clientId || "",
     clientName: body.clientName ?? existingTrip?.clientName,
     sellerId,
     createdAt: existingTrip?.createdAt ?? now,
     updatedAt: now
   };
 
+  reconcileTripUpdate(db, auth.user, existingTrip, trip);
   if (existingIndex >= 0) {
     db.trips[existingIndex] = trip;
   } else {
@@ -1002,7 +1132,7 @@ const handleCreateItinerary = async (
   const canCreate =
     auth.user.role === "ADMIN" ||
     (auth.user.role === "SELLER" && trip.sellerId === auth.user.userId) ||
-    (auth.user.role === "CLIENT" && trip.clientId === auth.user.userId);
+    (auth.user.role === "CLIENT" && canReadTrip(db, auth.user, trip));
 
   if (!canCreate) {
     sendError(response, 403, "Usuario nao pode criar roteiro para esta viagem");
@@ -1029,6 +1159,7 @@ const handleCreateItinerary = async (
     sendError(response, 400, "Alguns documentos nao pertencem a esta viagem", { missingIds: missingDocumentIds });
     return;
   }
+  if (documents.some((document) => document && !canReadDocument(db, auth.user, document))) throw new HttpError(403, "O roteiro não pode incluir documentos de outros participantes.");
 
   const now = new Date().toISOString();
   const itineraryId = randomUUID();
@@ -1068,13 +1199,13 @@ const handleListDocuments = (request: IncomingMessage, response: ServerResponse,
   const auth = requireAuth(request, db);
   const trip = getTripOr404(db, tripId);
 
-  if (!canAccessTrip(auth.user, trip)) {
+  if (!canReadTrip(db, auth.user, trip)) {
     sendError(response, 403, "Usuario nao pode acessar esta viagem");
     return;
   }
 
   sendJson(response, 200, {
-    documents: db.documents.filter((document) => document.tripId === tripId).map(publicDocument)
+    documents: db.documents.filter((document) => document.tripId === tripId && canReadDocument(db, auth.user, document) && (auth.user.role !== "CLIENT" || document.status === "AVAILABLE")).map(publicDocument)
   });
 };
 
@@ -1099,6 +1230,10 @@ const handleCreateUploadUrl = async (
   }
   const body = parsedBody.data;
 
+  if (body.audience === "PARTICIPANTS" && (!body.participantIds.length || body.participantIds.some((participantId) => !db.office.participants.some((participant) => participant.participantId === participantId && participant.tripId === tripId && participant.active)))) {
+    throw new HttpError(400, "Escolha os participantes ativos que poderão acessar o documento.");
+  }
+
   const now = new Date().toISOString();
   const documentId = randomUUID();
   const uploadId = randomUUID();
@@ -1112,7 +1247,9 @@ const handleCreateUploadUrl = async (
     status: "PENDING_UPLOAD",
     createdAt: now,
     updatedAt: now,
-    createdByUserId: auth.user.userId
+    createdByUserId: auth.user.userId,
+    audience: body.audience,
+    participantIds: body.audience === "PARTICIPANTS" ? body.participantIds : []
   };
 
   db.documents.unshift(document);
@@ -1216,8 +1353,13 @@ const handleUpload = async (request: IncomingMessage, response: ServerResponse, 
   }
   const localPath = join(uploadsDir, `${document.documentId}.pdf`);
 
-  await writeFile(localPath, buffer);
-  document.localPath = localPath;
+  if (postgres) {
+    pendingFiles.set(db, [{ documentId: document.documentId, content: buffer }]);
+    delete document.localPath;
+  } else {
+    await writeFile(localPath, buffer);
+    document.localPath = localPath;
+  }
   document.sizeBytes = buffer.length;
   document.updatedAt = new Date().toISOString();
   db.uploads = db.uploads.filter((candidate) => candidate.uploadId !== uploadId);
@@ -1256,17 +1398,17 @@ const handleUpdateDocumentStatus = async (
     sendError(response, 403, "Somente administradores podem arquivar documentos");
     return;
   }
-  if (status === "AVAILABLE" && requireDocumentReview && auth.user.role !== "ADMIN") {
+  if (status === "AVAILABLE" && (requireDocumentReview || db.office.publishedSettings.requireDocumentReview) && auth.user.role !== "ADMIN") {
     sendError(response, 403, "A liberacao de documentos pendentes exige um administrador");
     return;
   }
 
   if (status === "AVAILABLE") {
-    if (!document.localPath || !existsSync(document.localPath)) {
+    const pdf = await documentContent(document);
+    if (!pdf) {
       sendError(response, 409, "O arquivo ainda nao foi enviado");
       return;
     }
-    const pdf = await readFile(document.localPath);
     if (!isPdfFile(pdf)) {
       sendError(response, 415, "O arquivo enviado nao e um PDF valido");
       return;
@@ -1345,7 +1487,7 @@ const handleCreateDownloadUrl = async (
   await readJsonBody<unknown>(request);
   const trip = getTripOr404(db, tripId);
 
-  if (!canAccessTrip(auth.user, trip)) {
+  if (!canReadTrip(db, auth.user, trip)) {
     sendError(response, 403, "Usuario nao pode acessar esta viagem");
     return;
   }
@@ -1356,6 +1498,8 @@ const handleCreateDownloadUrl = async (
     sendError(response, 404, "Documento nao encontrado");
     return;
   }
+
+  if (!canReadDocument(db, auth.user, document)) throw new HttpError(403, "Este documento está restrito aos participantes autorizados.");
 
   if (document.status !== "AVAILABLE") {
     sendError(response, 409, "Documento nao esta liberado para download");
@@ -1385,7 +1529,7 @@ const handleDownload = async (_request: IncomingMessage, response: ServerRespons
     ? db.documents.find((candidate) => candidate.documentId === download.documentId)
     : undefined;
 
-  if (!download || !document?.localPath || !existsSync(document.localPath)) {
+  if (!download || !document) {
     sendError(response, 404, "Download expirado ou documento nao encontrado");
     return;
   }
@@ -1395,12 +1539,18 @@ const handleDownload = async (_request: IncomingMessage, response: ServerRespons
     return;
   }
 
+  const content = await documentContent(document);
+  if (!content) {
+    sendError(response, 404, "Download expirado ou documento nao encontrado");
+    return;
+  }
+
   response.writeHead(200, {
     ...corsHeaders,
     "content-type": document.contentType,
     "content-disposition": `attachment; filename="${document.fileName.replaceAll("\"", "_")}"`
   });
-  createReadStream(document.localPath).pipe(response);
+  response.end(content);
 };
 
 const handleDeleteDocument = async (
@@ -1428,9 +1578,10 @@ const handleDeleteDocument = async (
   db.documents = db.documents.filter((candidate) => candidate.documentId !== documentId);
   db.uploads = db.uploads.filter((candidate) => candidate.documentId !== documentId);
   db.downloads = db.downloads.filter((candidate) => candidate.documentId !== documentId);
+  if (postgres) pendingFiles.set(db, [{ documentId, content: null }]);
   await writeDb(db);
 
-  if (document.localPath && existsSync(document.localPath)) {
+  if (!postgres && document.localPath && existsSync(document.localPath)) {
     await unlink(document.localPath);
   }
 
@@ -1502,6 +1653,13 @@ export const server = createServer(async (request, response) => {
     const pathParts = url.pathname.split("/").filter(Boolean);
 
     if (request.method === "GET" && url.pathname === "/health") {
+      if (postgres) {
+        try { await postgres.check(); }
+        catch {
+          sendError(response, 503, "Banco de dados indisponivel", undefined, requestId);
+          return;
+        }
+      }
       sendJson(response, 200, { status: "ok" });
       return;
     }
@@ -1511,6 +1669,116 @@ export const server = createServer(async (request, response) => {
     }
 
     const db = await readDb();
+
+    if (request.method === "GET" && url.pathname === "/agency") {
+      response.setHeader("cache-control", "no-store");
+      sendJson(response, 200, publicAgency(db.office.publishedSettings));
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/public/action") {
+      const result = publicAction(db, await readJsonBody<unknown>(request));
+      await writeDb(db);
+      response.setHeader("cache-control", "no-store");
+      sendJson(response, 200, result);
+      return;
+    }
+    if (pathParts[0] === "office") {
+      const { user: actor } = requireAuth(request, db);
+      assertCrmActor(actor);
+      response.setHeader("cache-control", "no-store");
+      if (request.method === "GET" && pathParts.length === 1) {
+        sendJson(response, 200, officeSnapshot(db, actor));
+        return;
+      }
+      if (request.method === "POST" && pathParts.length === 2 && pathParts[1] === "commands") {
+        const result = applyOfficeCommand(db, actor, await readJsonBody<unknown>(request));
+        if (result.result.revokeDownloads && result.result.tripId) {
+          const affected = new Set(db.documents.filter((document) => document.tripId === result.result.tripId).map((document) => document.documentId));
+          db.downloads = db.downloads.filter((download) => !affected.has(download.documentId));
+        }
+        await writeDb(db);
+        sendJson(response, 200, result);
+        return;
+      }
+      notFound(response);
+      return;
+    }
+    if (pathParts[0] === "notifications") {
+      const { user: actor } = requireAuth(request, db);
+      response.setHeader("cache-control", "no-store");
+      if (request.method === "GET" && pathParts.length === 1) {
+        sendJson(response, 200, { notifications: db.office.notifications.filter((item) => item.userId === actor.userId) });
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/notifications/read") {
+        const body = z.strictObject({ notificationId: z.string().max(100).optional(), all: z.boolean().optional() }).safeParse(await readJsonBody<unknown>(request));
+        if (!body.success) throw new HttpError(400, "Informe a notificação a marcar como lida.");
+        for (const notification of db.office.notifications.filter((item) => item.userId === actor.userId && (body.data.all || item.notificationId === body.data.notificationId))) notification.readAt ??= new Date().toISOString();
+        await writeDb(db);
+        sendJson(response, 200, { updated: true });
+        return;
+      }
+      notFound(response);
+      return;
+    }
+    if (pathParts[0] === "trips" && pathParts[1] && ["experience", "checklist", "survey"].includes(pathParts[2] ?? "")) {
+      const { user: actor } = requireAuth(request, db);
+      response.setHeader("cache-control", "no-store");
+      if (request.method === "GET" && pathParts.length === 3 && pathParts[2] === "experience") {
+        sendJson(response, 200, travelerExperience(db, actor, pathParts[1]));
+        return;
+      }
+      if (request.method === "POST" && pathParts.length === 3 && pathParts[2] === "checklist") {
+        const checklist = saveTravelerChecklist(db, actor, pathParts[1], await readJsonBody<unknown>(request));
+        await writeDb(db);
+        sendJson(response, 200, checklist);
+        return;
+      }
+      if (request.method === "POST" && pathParts.length === 4 && pathParts[2] === "survey") {
+        const result = respondAsTraveler(db, actor, pathParts[1], pathParts[3], await readJsonBody<unknown>(request));
+        await writeDb(db);
+        sendJson(response, 200, result);
+        return;
+      }
+      notFound(response);
+      return;
+    }
+
+    if (pathParts[0] === "crm") {
+      const { user: actor } = requireAuth(request, db);
+      assertCrmActor(actor);
+      response.setHeader("cache-control", "no-store");
+      if (request.method === "GET" && pathParts.length === 1) {
+        sendJson(response, 200, crmSnapshot(db.crm, actor, db));
+        return;
+      }
+      if (request.method === "POST" && pathParts.length === 2 && pathParts[1] === "opportunities") {
+        const opportunity = createCrmOpportunity(db.crm, actor, db, await readJsonBody<unknown>(request));
+        await writeDb(db);
+        sendJson(response, 201, { opportunity });
+        return;
+      }
+      if (request.method === "PUT" && pathParts.length === 3 && pathParts[1] === "opportunities") {
+        const opportunity = updateCrmOpportunity(db.crm, actor, db, pathParts[2], await readJsonBody<unknown>(request));
+        await writeDb(db);
+        sendJson(response, 200, { opportunity });
+        return;
+      }
+      if (request.method === "POST" && pathParts.length === 2 && pathParts[1] === "tasks") {
+        const task = createCrmTask(db.crm, actor, await readJsonBody<unknown>(request));
+        await writeDb(db);
+        sendJson(response, 201, { task });
+        return;
+      }
+      if (request.method === "PUT" && pathParts.length === 3 && pathParts[1] === "tasks") {
+        const task = updateCrmTask(db.crm, actor, pathParts[2], await readJsonBody<unknown>(request));
+        await writeDb(db);
+        sendJson(response, 200, { task });
+        return;
+      }
+      notFound(response);
+      return;
+    }
 
     if (request.method === "POST" && url.pathname === "/auth/login") {
       await handleAuthLogin(request, response, db);
@@ -1539,6 +1807,11 @@ export const server = createServer(async (request, response) => {
 
     if (request.method === "POST" && pathParts[0] === "users" && pathParts[2] === "activation-email" && pathParts.length === 3) {
       await handleResendActivation(request, response, db, pathParts[1]);
+      return;
+    }
+
+    if ((request.method === "GET" || request.method === "PUT") && pathParts[0] === "users" && pathParts[2] === "profile" && pathParts.length === 3) {
+      await handleClientProfile(request, response, db, pathParts[1]);
       return;
     }
 
@@ -1642,10 +1915,10 @@ export const server = createServer(async (request, response) => {
       typeof error === "object" && error !== null && "statusCode" in error
         ? Number(error.statusCode)
         : 500;
-    const message = error instanceof Error ? error.message : "Erro interno";
+    const message = statusCode >= 500 ? "Erro interno" : error instanceof Error ? error.message : "Erro interno";
 
     if (statusCode >= 500) {
-      console.error(error);
+      console.error("API request failed", { requestId, name: error instanceof Error ? error.name : "Error" });
     }
 
     sendError(response, Number.isFinite(statusCode) ? statusCode : 500, message, undefined, requestId);
@@ -1667,13 +1940,35 @@ export const startLocalServer = async () => {
   const address = server.address();
   const actualPort = address && typeof address === "object" ? address.port : port;
   console.log(`Casa Forte local API running on http://${host}:${actualPort}`);
+  console.log(`Storage: ${postgres ? "PostgreSQL (Neon), including PDFs" : "local JSON and PDFs"}`);
   if (configuredPublicBaseUrl) {
     console.log(`Public base URL: ${configuredPublicBaseUrl}`);
   }
+  const tick = async () => {
+    const release = await acquireDatabaseWriteLock();
+    try {
+      const db = await readDb();
+      if (runOfficeAutomations(db).changed) await writeDb(db);
+    } catch { console.error("Falha nas rotinas de acompanhamento. A proxima execucao tentara novamente."); }
+    finally { release(); }
+  };
+  await tick();
+  const timer = setInterval(() => { void tick(); }, 60_000);
+  timer.unref();
+  server.once("close", () => clearInterval(timer));
+  if (postgres) server.once("close", () => { void postgres.close().catch(() => console.error("Could not close PostgreSQL pool.")); });
   return server;
 };
 
 const invokedFile = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : "";
 if (import.meta.url === invokedFile) {
-  await startLocalServer();
+  try { await startLocalServer(); }
+  catch (error) {
+    // Connection errors can contain database credentials. Print only setup errors
+    // written by this application; driver failures get a generic diagnostic.
+    const message = error instanceof Error && !('code' in error) ? error.message : "Could not initialize PostgreSQL. Check DATABASE_URL and Neon availability.";
+    console.error(message);
+    await postgres?.close();
+    process.exitCode = 1;
+  }
 }

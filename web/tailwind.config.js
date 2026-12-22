@@ -7,9 +7,9 @@ export default {
   theme: {
     extend: {
       colors: {
-        wine: "#330908",
-        burgundy: "#4D0C0B",
-        gold: "#BBA374",
+        wine: "rgb(var(--brand-wine, 51 9 8) / <alpha-value>)",
+        burgundy: "rgb(var(--brand-primary, 77 12 11) / <alpha-value>)",
+        gold: "rgb(var(--brand-secondary, 187 163 116) / <alpha-value>)",
         champagne: "#EFE0BF",
         beige: "#F6EFE2",
         cream: "#FFF9EF",

@@ -29,7 +29,7 @@ export default function ClientTrips() {
   const [activeFilter, setActiveFilter] = useState<"ALL" | TripStatus>("ALL");
 
   const trips = portalTrips.filter(
-    (trip) => trip.clientId === auth?.clientId && isClientVisibleTrip(trip)
+    (trip) => (Boolean(auth?.accessToken) || trip.clientId === auth?.clientId) && isClientVisibleTrip(trip)
   );
   const filteredTrips =
     activeFilter === "ALL" ? trips : trips.filter((trip) => trip.status === activeFilter);

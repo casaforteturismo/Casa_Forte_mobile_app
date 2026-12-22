@@ -5,6 +5,7 @@ import { config } from "../shared/config.js";
 import { HttpError } from "../shared/http.js";
 import type { FlightSegment } from "./travelDetails.js";
 import type { TouristDestination } from "./touristDestinations.js";
+import type { TripRouteLeg } from "./tripRoute.js";
 
 export type TripStatus =
   | "DRAFT"
@@ -24,7 +25,9 @@ export type Trip = {
   sellerId?: string;
   status: TripStatus;
   destination?: string;
+  origin?: string;
   touristDestinations?: TouristDestination[];
+  routeLegs?: TripRouteLeg[];
   destinationImageKey?: string;
   imageUrl?: string;
   imageKey?: string;
@@ -102,7 +105,9 @@ export const toTripDto = (trip: Trip) => ({
   tripId: trip.tripId,
   title: trip.title,
   destination: trip.destination,
+  origin: trip.origin,
   touristDestinations: trip.touristDestinations ?? [],
+  routeLegs: trip.routeLegs ?? [],
   destinationImageKey: trip.destinationImageKey ?? trip.imageKey,
   imageKey: trip.imageKey ?? trip.destinationImageKey,
   imageUrl: trip.imageUrl,

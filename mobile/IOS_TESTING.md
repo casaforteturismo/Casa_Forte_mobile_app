@@ -1,5 +1,8 @@
 # iOS: build e testes a partir do Windows
 
+Para a entrega em TestFlight/App Store, consulte a [preparacao de deploy iOS](IOS_RELEASE.md),
+que complementa os testes de simulador descritos abaixo.
+
 O aplicativo existente usa React Native/Expo e tem identificador iOS
 `br.com.casaforteturismo.travel`. O APK e o Android Studio servem para Android.
 Para executar a versao iOS sem Mac ou iPhone, gere um build de simulador no EAS
@@ -148,6 +151,10 @@ npm.cmd run build:ios:testflight
 ```
 
 O comando gera o build para aparelho; nao envia automaticamente ao TestFlight.
+O perfil agora usa o canal exclusivo `production-ios`, Xcode 26 e validacao
+obrigatoria da API HTTPS e da politica de privacidade. Configure tambem
+`EXPO_PUBLIC_PRIVACY_POLICY_URL` no ambiente **production**. O runtime iOS usa
+fingerprint para vincular atualizacoes ao codigo nativo compativel.
 O envio ao App Store Connect e a disponibilizacao aos testadores sao etapas
 posteriores. Esse artefato nao roda nos simuladores acima. Mudancas nativas
 exigem novo binario e revisao de `runtimeVersion` antes de publicar OTA.

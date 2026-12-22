@@ -10,7 +10,7 @@
       "ios",
       "android"
     ],
-    "runtimeVersion": "0.1.0",
+    "runtimeVersion": "0.2.0",
     "updates": {
       "enabled": true,
       "checkAutomatically": "ON_LOAD",
@@ -24,7 +24,31 @@
     },
     "ios": {
       "bundleIdentifier": "br.com.casaforteturismo.travel",
-      "supportsTablet": true
+      "supportsTablet": true,
+      "buildNumber": "1",
+      "runtimeVersion": {
+        "policy": "fingerprint"
+      },
+      "config": {
+        "usesNonExemptEncryption": false
+      },
+      "privacyManifests": {
+        "NSPrivacyTracking": false,
+        "NSPrivacyAccessedAPITypes": [
+          {
+            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults",
+            "NSPrivacyAccessedAPITypeReasons": ["CA92.1"]
+          },
+          {
+            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryFileTimestamp",
+            "NSPrivacyAccessedAPITypeReasons": ["C617.1"]
+          },
+          {
+            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryDiskSpace",
+            "NSPrivacyAccessedAPITypeReasons": ["E174.1"]
+          }
+        ]
+      }
     },
     "android": {
       "package": "br.com.casaforteturismo.travel",

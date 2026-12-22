@@ -10,7 +10,7 @@ O ambiente disponível é Windows, sem iPhone ou Mac. A preparação do build e 
 - Usar API de testes acessível por HTTPS pelo simulador remoto. O endereço `127.0.0.1` do simulador não aponta para o Windows que hospeda a API.
 - Separar contas fictícias: cliente A com duas viagens diferentes, cliente B com uma viagem, cliente sem viagens, administrador e vendedor. Manter senhas e tokens fora deste documento e das capturas.
 - Preparar uma viagem com dados de aéreo, hotel, transfer, destinos do roteiro e PDF liberado; outra sem documentos e com alguns dados de serviço ausentes.
-- Para testar convites de clientes, usar ambiente isolado com caixa de e-mail de testes ou captura SMTP. O fluxo de ativação continua no portal, não há tela de definição inicial de senha no app.
+- Para testar convites de clientes, cadastrar as contas pelo painel web em ambiente isolado com caixa de e-mail de testes ou captura SMTP. Validar a ativação no portal e na opção `Primeiro acesso` do app.
 - Executar primeiro em um iPhone simulado. Repetir layout e navegação em iPad, pois `supportsTablet` está habilitado em `mobile/app.json`.
 
 ## Roteiro manual
@@ -36,10 +36,10 @@ Os resultados abaixo são critérios esperados. Preencher o resultado observado 
 | IOS-15 | Com sessão válida, encerrar e abrir novamente o app. | O usuário volta autenticado com o perfil correto. Registrar se a sessão foi restaurada e se a API respondeu. |
 | IOS-16 | No `Perfil`, tocar em `Sair da conta`; encerrar e abrir novamente o app. | O login reaparece e os dados da sessão anterior não ficam acessíveis. |
 | IOS-17 | Após sair do cliente A, entrar com o cliente B e consultar viagens/documentos. | Somente dados do cliente B são exibidos; não permanecem viagens ou PDFs do cliente A. |
-| IOS-18 | Entrar como administrador; alternar `Visão geral`, `Clientes` e `Viagens`; abrir e cancelar os formulários. | O painel administrativo carrega, os formulários têm rótulos legíveis e cancelar não grava alterações. |
-| IOS-19 | Em ambiente isolado, cadastrar viagem fictícia vinculada a um cliente; editar seus dados e recarregar. | A viagem mantém o vínculo correto e os valores salvos. Informações inválidas exibem erro sem indicar sucesso. |
-| IOS-20 | Com e-mail de testes configurado, cadastrar cliente apenas com nome/e-mail; testar convite e reenvio de conta pendente. | Não se pede senha ao administrador; o estado de ativação é informado. Falha de envio não é apresentada como convite enviado. Conferir ativação no portal separadamente. |
-| IOS-21 | Entrar como vendedor e depois sair. | Aparece `Use o painel web`, sem acesso ao dashboard de cliente ou painel de administrador; sair retorna ao login. |
+| IOS-18 | Tentar entrar com uma conta de administrador válida. | O login é recusado com orientação para usar o painel web; nenhuma tela administrativa é aberta. |
+| IOS-19 | Tentar entrar com uma conta de vendedor válida. | O login é recusado com orientação para usar o painel web; nenhuma carteira ou dado interno é carregado. |
+| IOS-20 | Em ambiente isolado, atualizar uma instalação antiga que tenha sessão de administrador ou vendedor; reabrir o app. | A sessão interna é removida do dispositivo e o login reaparece. Somente uma conta de cliente pode acessar a experiência do viajante. |
+| IOS-21 | Se usar Cognito, tentar entrar com contas nos grupos `CLIENT` + `ADMIN` e `CLIENT` + `SELLER`. | As duas contas são recusadas; somente perfis de cliente sem papéis internos entram no mobile. Marcar como não aplicável quando a autenticação for local. |
 | IOS-22 | Se Cognito estiver configurado, usar conta com TOTP; informar código incompleto, incorreto e correto. | Código incompleto não habilita confirmação; código incorreto produz erro; código válido conclui login. Caso a rodada use apenas autenticação local, marcar como não aplicável. |
 | IOS-23 | Rolar telas longas para baixo e para cima; alternar abas; verificar iPhone e iPad em retrato. | A barra inferior reaparece ao retornar ao topo/trocar de tela; conteúdo, botões e textos não ficam sob recortes ou indicador inferior. |
 | IOS-24 | Aumentar o tamanho de texto e inspecionar foco/leitura com os recursos de acessibilidade disponíveis no ambiente. | Campos e ações permanecem compreensíveis e utilizáveis. Registrar quais recursos foram efetivamente testados; inspeção visual não comprova funcionamento com VoiceOver. |
@@ -54,7 +54,7 @@ Os resultados abaixo são critérios esperados. Preencher o resultado observado 
 | Build para simulador | Compilação do artefato para o simulador, quando o build concluir. | Instalação, inicialização e uso; um build concluído não aprova o roteiro manual. |
 | Execução em simulador remoto | Comportamento observado nos modelos/versões e condições registrados. | Instalação em aparelho, desempenho real, integração com apps ausentes do simulador e distribuição TestFlight/App Store. |
 
-O plano deriva principalmente de `mobile/src/application/App.tsx`, `mobile/src/features/auth/LoginScreen.tsx`, `mobile/src/features/auth/AuthProvider.tsx`, `mobile/src/features/admin/AdminHomeScreen.tsx` e `mobile/src/services/auth/authService.ts`. A configuração de testes existente está em `mobile/vitest.config.ts` e executa arquivos `src/**/*.test.ts` em Node.
+O plano deriva principalmente de `mobile/src/application/App.tsx`, `mobile/src/features/auth/LoginScreen.tsx`, `mobile/src/features/auth/AuthProvider.tsx` e `mobile/src/services/auth/authService.ts`. O app Android/iOS é exclusivo para clientes; administração e vendas ficam no painel web. A configuração de testes existente está em `mobile/vitest.config.ts` e executa arquivos `src/**/*.test.ts` em Node.
 
 Os rótulos acessíveis atuais incluem `E-mail`, `Senha`, `Entrar`, `Confirmar código`, as quatro opções da navegação inferior, `Voltar à tela anterior` e ações `Abrir documento …`/`Abrir viagem …`. Eles ajudam a localizar os controles. Este plano não adiciona nem declara execução de testes automatizados de interface.
 

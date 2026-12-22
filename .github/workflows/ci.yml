@@ -42,6 +42,12 @@ jobs:
       - name: Verify client activation contract
         run: node scripts/generate-client-activation-contract.mjs --check
 
+      - name: Verify CRM contract
+        run: node scripts/generate-crm-contract.mjs --check
+
+      - name: Verify office contract
+        run: node scripts/generate-office-contract.mjs --check
+
       - name: Test backend
         run: npm test
         working-directory: backend/itinerary-service
@@ -79,6 +85,10 @@ jobs:
         working-directory: mobile
         env:
           CI: "1"
+
+      - name: Test web
+        run: npm test
+        working-directory: web
 
       - name: Build web
         run: npm run build

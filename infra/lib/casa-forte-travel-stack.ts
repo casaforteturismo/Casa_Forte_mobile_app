@@ -347,6 +347,8 @@ export class CasaForteTravelStack extends Stack {
     const invitationEnvironment = {
       NODE_ENV: "production",
       CLIENT_ACTIVATION_BASE_URL: activationBaseUrl ?? "",
+      CLIENT_IOS_APP_URL: getContextString(this, "clientIosAppUrl") ?? "",
+      CLIENT_ANDROID_APP_URL: getContextString(this, "clientAndroidAppUrl") ?? "",
       SMTP_CONFIG_SECRET_ID: smtpSecretArn ?? ""
     };
     const createUserFunction = createBackendFunction(
@@ -373,6 +375,12 @@ export class CasaForteTravelStack extends Stack {
       "ListUsersFunction",
       `casa-forte-list-users-${props.stage}`,
       "listUsers.ts"
+    );
+
+    const clientProfileFunction = createBackendFunction(
+      "ClientProfileFunction",
+      `casa-forte-client-profile-${props.stage}`,
+      "clientProfile.ts"
     );
 
     const listTripDocumentsFunction = createBackendFunction(
@@ -499,7 +507,7 @@ export class CasaForteTravelStack extends Stack {
       }));
     }
     activateClientFunction.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["cognito-idp:AdminSetUserPassword", "cognito-idp:AdminUpdateUserAttributes"], resources: [userPool.userPoolArn]
+      actions: ["cognito-idp:AdminSetUserPassword", "cognito-idp:AdminUpdateUserAttributes", "cognito-idp:ListUsers"], resources: [userPool.userPoolArn]
     }));
 
     listUsersFunction.addToRolePolicy(
@@ -508,6 +516,16 @@ export class CasaForteTravelStack extends Stack {
         resources: [userPool.userPoolArn]
       })
     );
+
+    clientProfileFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["cognito-idp:ListUsers", "cognito-idp:AdminListGroupsForUser"],
+      resources: [userPool.userPoolArn]
+    }));
+    clientProfileFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:ConditionCheckItem"],
+      resources: [table.tableArn],
+      conditions: { "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["USER#*"] } }
+    }));
 
     listTripDocumentsFunction.addToRolePolicy(
       new iam.PolicyStatement({
@@ -572,6 +590,7 @@ export class CasaForteTravelStack extends Stack {
           apigatewayv2.CorsHttpMethod.OPTIONS,
           apigatewayv2.CorsHttpMethod.GET,
           apigatewayv2.CorsHttpMethod.POST,
+          apigatewayv2.CorsHttpMethod.PUT,
           apigatewayv2.CorsHttpMethod.DELETE
         ],
         allowHeaders: [
@@ -683,6 +702,10 @@ export class CasaForteTravelStack extends Stack {
     addJwtRoute(
       "ResendClientActivationIntegration", "/users/{userId}/activation-email",
       [apigatewayv2.HttpMethod.POST], resendClientActivationFunction
+    );
+    addJwtRoute(
+      "ClientProfileIntegration", "/users/{userId}/profile",
+      [apigatewayv2.HttpMethod.GET, apigatewayv2.HttpMethod.PUT], clientProfileFunction
     );
     api.addRoutes({
       path: "/auth/activate", methods: [apigatewayv2.HttpMethod.POST],

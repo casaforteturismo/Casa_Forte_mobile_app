@@ -14,6 +14,7 @@ import {
   MapPin,
   MessageCircle,
   Plane,
+  Route,
   Shield,
   Sparkles,
 } from "lucide-react";
@@ -32,6 +33,8 @@ import {
 } from "../../mock";
 import { openConsultantWhatsApp } from "../../utils/browserActions";
 import { usePortalData } from "../../data/PortalDataContext";
+import { TripMapDestination, TripRouteList } from "../../components/TripRoute";
+import { TravelerExperiencePanel } from "../../features/office/TravelerExperiencePanel";
 
 type RowItem = { label: string; value: string; icon?: React.ElementType };
 
@@ -214,12 +217,14 @@ export default function ClientTripDetail() {
         </div>
       </section>
 
+      <div className="px-4 pt-5 lg:px-8 xl:px-10 2xl:px-12"><TravelerExperiencePanel key={trip.tripId} documents={documents} trip={trip} /></div>
       <div className="grid w-full gap-5 px-4 pt-5 lg:grid-cols-[minmax(0,1fr)_340px] lg:px-8 xl:px-10 2xl:grid-cols-[minmax(0,1fr)_400px] 2xl:px-12">
         <div className="space-y-5">
           <section className="surface p-4">
             <div className="mb-3 flex items-center justify-between gap-4">
               <div>
                 <h2 className="text-lg font-black text-ink">Resumo da jornada</h2>
+                {trip.origin ? <p className="mt-1 text-sm font-bold text-burgundy">{trip.origin} → {trip.destination}</p> : null}
                 <p className="mt-1 text-xs font-bold text-muted">
                   Acompanhe o andamento geral da sua viagem.
                 </p>
@@ -265,6 +270,35 @@ export default function ClientTripDetail() {
               </button>
             </div>
           </section>
+
+          {trip.routeLegs?.length ? (
+            <section aria-labelledby="client-trip-route" className="surface p-4">
+              <div className="mb-4 flex items-center gap-3">
+                <span className="icon-tile"><Route className="h-5 w-5" aria-hidden="true" /></span>
+                <h2 className="text-lg font-black text-ink" id="client-trip-route">Rota da viagem</h2>
+              </div>
+              <TripRouteList legs={trip.routeLegs} />
+            </section>
+          ) : null}
+
+          {trip.touristDestinations?.length ? (
+            <section aria-labelledby="client-trip-points" className="surface p-4">
+              <div className="mb-4 flex items-center gap-3">
+                <span className="icon-tile"><MapPin className="h-5 w-5" aria-hidden="true" /></span>
+                <h2 className="text-lg font-black text-ink" id="client-trip-points">Pontos turísticos</h2>
+              </div>
+              <ul className="space-y-2.5">
+                {trip.touristDestinations.map((place) => (
+                  <li key={place.destinationId}>
+                    <TripMapDestination coordinates={place} destination={place.name}>
+                      <p className="break-words text-sm font-extrabold text-ink">{place.name}</p>
+                      <p className="mt-0.5 break-words text-xs font-semibold text-muted">{place.address}</p>
+                    </TripMapDestination>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
 
           {flightSections.map((section) => (
             <DetailSection key={section.title} icon={Plane} rows={section.rows} title={section.title} />

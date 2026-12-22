@@ -6,12 +6,26 @@ export type TripStatus =
   | "CANCELLED"
   | "BLOCKED";
 
-export type TouristDestination = {
+export type TripCoordinates = {
+  latitude?: number;
+  longitude?: number;
+};
+
+export type TouristDestination = TripCoordinates & {
   destinationId: string;
   name: string;
   address: string;
-  latitude?: number;
-  longitude?: number;
+};
+
+export type TripRouteLeg = TripCoordinates & {
+  legId: string;
+  origin: string;
+  destination: string;
+  originLatitude?: number;
+  originLongitude?: number;
+  transport: "FLIGHT" | "CAR" | "BUS" | "TRAIN" | "BOAT" | "OTHER";
+  date?: string;
+  time?: string;
 };
 
 export type FlightSegment = {
@@ -31,9 +45,11 @@ export type Trip = {
   tripId: string;
   title: string;
   destination: string;
+  origin?: string;
   imageKey: string;
   destinationImageKey?: string;
   touristDestinations?: TouristDestination[];
+  routeLegs?: TripRouteLeg[];
   imageUrl?: string;
   airportName?: string;
   airline?: string;
@@ -76,11 +92,14 @@ export type Trip = {
   endDate: string;
   status: TripStatus;
   clientId: string;
+  buyerContactId?: string;
   clientName?: string;
   sellerId?: string;
   createdAt?: string;
   updatedAt?: string;
 };
+
+export type UpsertTripInput = Omit<Trip, "tripId"> & { tripId?: string; expectedUpdatedAt?: string };
 
 export type ExtractableTravelDocumentType = "FLIGHT" | "HOTEL" | "TRANSFER" | "INSURANCE";
 

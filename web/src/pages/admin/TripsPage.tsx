@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
-import { Download, FilePlus2, FileText, Filter, Plus, Search, Trash2, X } from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { ArrowLeft, Download, FilePlus2, FileText, Filter, Plus, Search, Trash2, X } from "lucide-react";
 import type {
   Client,
   ExtractableTravelDocumentType,
@@ -23,6 +23,15 @@ import {
 import { usePortalData } from "../../data/PortalDataContext";
 import { extractTravelDocumentDetails, type ExtractionProgress } from "../../services/travelDocumentExtraction";
 import { useAuth } from "../../App";
+import { useOffice } from "../../features/office/OfficeProvider";
+import { clientPath, matchesCrmSearch } from "./crm";
+import { TripRouteFields, withRouteCoordinateDraft, type TripRouteDraft } from "./TripRouteFields";
+import { readCoordinateDraft, TripCoordinatesFields, withCoordinateDraft, type WithCoordinateDraft } from "./TripCoordinatesFields";
+import { getMapsDirectionsUrl } from "../../utils/tripMaps";
+import { DateField } from "../../components/DateField";
+import { CityAutocomplete } from "../../components/CityAutocomplete";
+import { getPublishedAgency } from "../../data/AgencyContext";
+import { env } from "../../config/env";
 
 const ALL_STATUSES: TripStatus[] = [
   "CONFIRMED",
@@ -56,6 +65,8 @@ const DOCUMENT_STATUS_LABELS: Record<TravelDocument["status"], string> = {
 };
 
 type TripFormState = {
+  sellerId: string;
+  origin: string;
   destination: string;
   title: string;
   clientName: string;
@@ -63,7 +74,9 @@ type TripFormState = {
   startDate: string;
   endDate: string;
   status: TripStatus;
-  touristDestinations: TouristDestination[];
+  touristDestinations: WithCoordinateDraft<TouristDestination>[];
+  routeLegs: TripRouteDraft[];
+  expectedUpdatedAt?: string;
 };
 
 type DocumentFormState = {
@@ -84,6 +97,10 @@ type StoredAdminSettings = {
 const SETTINGS_STORAGE_KEY = "casa-forte-admin-settings-v1";
 
 const getEmptyDocumentForm = (): DocumentFormState => {
+  if (env.authProvider === "local") {
+    const agency = getPublishedAgency();
+    return { fileDataUrl: undefined, uploadFile: undefined, fileName: "", documentType: "FLIGHT", mimeType: undefined, sizeKb: "1", status: agency.requireDocumentReview ? "PENDING_UPLOAD" : agency.defaultDocumentStatus };
+  }
   try {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
     const settings = raw ? (JSON.parse(raw) as StoredAdminSettings) : null;
@@ -114,48 +131,32 @@ const getEmptyDocumentForm = (): DocumentFormState => {
   }
 };
 
-const getTripFormState = (trip?: Trip): TripFormState => ({
-  destination: trip?.destination ?? "",
-  title: trip?.title ?? "",
-  clientName: trip?.clientName ?? "",
-  clientId: trip?.clientId ?? "",
-  startDate: trip?.startDate ?? new Date().toISOString().slice(0, 10),
-  endDate: trip?.endDate ?? new Date().toISOString().slice(0, 10),
-  status: trip?.status ?? "DRAFT",
-  touristDestinations: trip?.touristDestinations?.map((destination) => ({ ...destination })) ?? [],
-});
+const getTripFormState = (trip?: Trip): TripFormState => {
+  return {
+    sellerId: trip?.sellerId ?? "",
+    origin: trip?.origin ?? "",
+    destination: trip?.destination ?? "",
+    title: trip?.title ?? "",
+    clientName: trip?.clientName ?? "",
+    clientId: trip?.clientId ?? "",
+    startDate: trip?.startDate ?? "",
+    endDate: trip?.endDate ?? "",
+    status: trip?.status ?? "DRAFT",
+    touristDestinations: trip?.touristDestinations?.map((destination) => withCoordinateDraft(destination)) ?? [],
+    routeLegs: trip?.routeLegs?.map(withRouteCoordinateDraft) ?? [],
+    expectedUpdatedAt: trip?.updatedAt,
+  };
+};
 
-const createTouristDestination = (): TouristDestination => ({
+const createTouristDestination = (): WithCoordinateDraft<TouristDestination> => ({
   destinationId:
     globalThis.crypto?.randomUUID?.() ??
     `destination-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   name: "",
   address: "",
+  latitude: "",
+  longitude: "",
 });
-
-const validateTouristDestinations = (destinations: TouristDestination[]) => {
-  for (const destination of destinations) {
-    if (!destination.name.trim() || !destination.address.trim()) {
-      return "Preencha o nome e o endereço de todos os pontos turísticos.";
-    }
-
-    const hasLatitude = destination.latitude !== undefined;
-    const hasLongitude = destination.longitude !== undefined;
-
-    if (hasLatitude !== hasLongitude) {
-      return "Informe latitude e longitude juntas ou deixe ambas em branco.";
-    }
-
-    if (
-      (hasLatitude && (!Number.isFinite(destination.latitude) || destination.latitude! < -90 || destination.latitude! > 90)) ||
-      (hasLongitude && (!Number.isFinite(destination.longitude) || destination.longitude! < -180 || destination.longitude! > 180))
-    ) {
-      return "Confira as coordenadas: latitude entre -90 e 90 e longitude entre -180 e 180.";
-    }
-  }
-
-  return undefined;
-};
 
 const getDocumentStatusLabel = (status: TravelDocument["status"]) =>
   DOCUMENT_STATUS_LABELS[status] ?? status;
@@ -201,7 +202,9 @@ type PendingExtraction = {
 
 export default function AdminTrips() {
   const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
   const { auth, listUsers } = useAuth();
+  const { data: officeData, reload: refreshOffice } = useOffice();
   const {
     addDocument,
     documents,
@@ -224,6 +227,13 @@ export default function AdminTrips() {
   const [editingTripId, setEditingTripId] = useState<string | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [form, setForm] = useState<TripFormState>(getTripFormState());
+  const [tripFormError, setTripFormError] = useState("");
+  const [tripFeedback, setTripFeedback] = useState("");
+  const [focusRoute, setFocusRoute] = useState(false);
+  const [isSavingTrip, setIsSavingTrip] = useState(false);
+  const savingTrip = useRef(false);
+  const tripDialog = useRef<HTMLDialogElement>(null);
+  const openedRequest = useRef("");
   const [documentTrip, setDocumentTrip] = useState<Trip | null>(null);
   const [documentForm, setDocumentForm] = useState<DocumentFormState>(getEmptyDocumentForm);
   const [updatingDocumentId, setUpdatingDocumentId] = useState<string | null>(null);
@@ -244,6 +254,7 @@ export default function AdminTrips() {
         email: user.email,
         phone: "",
         tripsCount: 0,
+        active: user.active,
       })));
     } catch (caughtError) {
       setClientLoadError(
@@ -269,12 +280,16 @@ export default function AdminTrips() {
     return [];
   }, [auth?.mode, isAdmin, isRemote, managedClients, trips]);
 
-  const filtered = trips.filter((trip) => {
-    const normalizedSearch = search.toLowerCase();
-    const matchesSearch =
-      !normalizedSearch ||
-      trip.destination.toLowerCase().includes(normalizedSearch) ||
-      (trip.clientName ?? "").toLowerCase().includes(normalizedSearch);
+  const scopedClientId = isAdmin ? searchParams.get("clientId") : null;
+  const scopedClient = selectableClients.find((client) => client.clientId === scopedClientId);
+  const scopedTrips = scopedClientId ? trips.filter((trip) => trip.clientId === scopedClientId) : trips;
+  const requestedTripId = searchParams.get("edit");
+  const requestedTrip = requestedTripId ? scopedTrips.find((trip) => trip.tripId === requestedTripId) : undefined;
+  const requestedRoute = searchParams.get("section") === "route";
+  const requestedNew = Boolean(scopedClientId && searchParams.get("new") === "1");
+  const filtered = scopedTrips.filter((trip) => {
+    const routeStops = trip.routeLegs?.flatMap((leg) => [leg.origin, leg.destination]) ?? [];
+    const matchesSearch = matchesCrmSearch(search, trip.origin, trip.destination, trip.title, trip.clientName, ...routeStops);
     const matchesFilter = filter === "ALL" || trip.status === filter;
     return matchesSearch && matchesFilter;
   });
@@ -283,16 +298,52 @@ export default function AdminTrips() {
     ? documents.filter((doc) => doc.tripId === documentTrip.tripId)
     : [];
 
-  const openNewTripForm = () => {
-    setEditingTripId(null);
-    setForm(getTripFormState());
+  const launchTripForm = useCallback((trip?: Trip, client?: Client, editRoute = false) => {
+    setEditingTripId(trip?.tripId ?? null);
+    const nextForm = getTripFormState(trip);
+    setForm(client ? { ...nextForm, clientId: client.clientId, clientName: client.name } : nextForm);
+    setTripFormError("");
+    setTripFeedback("");
+    setFocusRoute(editRoute);
     setIsFormOpen(true);
-  };
+  }, []);
 
-  const openEditTripForm = (trip: Trip) => {
-    setEditingTripId(trip.tripId);
-    setForm(getTripFormState(trip));
-    setIsFormOpen(true);
+  useEffect(() => {
+    const request = requestedTripId ? `edit:${requestedTripId}` : requestedNew ? `new:${scopedClientId}` : "";
+    if (request === openedRequest.current) return;
+    if (requestedTrip) {
+      openedRequest.current = request;
+      launchTripForm(requestedTrip, scopedClient, requestedRoute);
+    } else if (!requestedTripId && requestedNew && scopedClient && scopedClient.active !== false) {
+      openedRequest.current = request;
+      launchTripForm(undefined, scopedClient);
+    } else if (!request) {
+      openedRequest.current = "";
+      setIsFormOpen(false);
+    }
+  }, [launchTripForm, requestedNew, requestedRoute, requestedTrip, requestedTripId, scopedClient, scopedClientId]);
+
+  useEffect(() => {
+    if (isFormOpen && !tripDialog.current?.open) {
+      tripDialog.current?.showModal();
+      if (focusRoute) {
+        const routeHeading = tripDialog.current?.querySelector<HTMLElement>("#trip-route-editor");
+        routeHeading?.scrollIntoView({ block: "start" });
+        routeHeading?.focus({ preventScroll: true });
+      } else {
+        tripDialog.current?.querySelector("input")?.focus();
+      }
+    }
+  }, [focusRoute, isFormOpen]);
+
+  const closeTripForm = (tripFeedback?: string) => {
+    tripDialog.current?.close();
+    setIsFormOpen(false);
+    if (scopedClientId && (requestedNew || requestedTripId)) {
+      navigate(clientPath(scopedClientId), { replace: true, state: { tripFeedback } });
+    } else if (tripFeedback) {
+      setTripFeedback(tripFeedback);
+    }
   };
 
   const openDocumentManager = (trip: Trip) => {
@@ -303,7 +354,7 @@ export default function AdminTrips() {
 
   const updateTouristDestination = (
     destinationId: string,
-    updates: Partial<TouristDestination>,
+    updates: Partial<WithCoordinateDraft<TouristDestination>>,
   ) => {
     setForm((current) => ({
       ...current,
@@ -313,98 +364,80 @@ export default function AdminTrips() {
     }));
   };
 
-  const saveTripLocal = () => {
-    const destination = form.destination.trim();
-    const clientName = form.clientName.trim();
-    const clientId = form.clientId.trim();
-
-    if (!destination || !clientName || !clientId) {
-      window.alert("Informe destino e selecione um cliente para salvar a viagem.");
-      return;
-    }
-
-    if (editingTripId) {
-      const currentTrip = trips.find((trip) => trip.tripId === editingTripId);
-
-      if (!currentTrip) {
-        window.alert("Viagem não encontrada para edição.");
-        return;
-      }
-
-      upsertTrip({
-        ...currentTrip,
-        ...form,
-        destination,
-        clientName,
-        title: form.title.trim() || currentTrip.title,
-      });
-    } else {
-      upsertTrip({
-        tripId: `local-${Date.now()}`,
-        title: form.title.trim() || `Viagem para ${destination}`,
-        destination,
-        imageKey: "lisbon",
-        startDate: form.startDate,
-        endDate: form.endDate,
-        status: form.status,
-        clientId,
-        clientName,
-        touristDestinations: form.touristDestinations,
-      });
-    }
-
-    setIsFormOpen(false);
-  };
-
   const saveTrip = async () => {
-    const touristDestinationError = validateTouristDestinations(form.touristDestinations);
-
-    if (touristDestinationError) {
-      window.alert(touristDestinationError);
-      return;
-    }
-
-    if (!isRemote) {
-      saveTripLocal();
-      return;
-    }
-
+    if (savingTrip.current) return;
+    const origin = form.origin.trim();
     const destination = form.destination.trim();
     const clientName = form.clientName.trim();
     const clientId = form.clientId.trim();
 
-    if (!destination || !clientName || !clientId) {
-      window.alert("Informe destino, cliente e ID do cliente para salvar a viagem.");
+    const buyerContactId = editingTripId ? trips.find((trip) => trip.tripId === editingTripId)?.buyerContactId : undefined;
+    if (!destination || !clientName || (!clientId && !buyerContactId) || (!editingTripId && !origin)) {
+      setTripFormError("Informe o local de partida, o destino final e selecione um cliente.");
       return;
     }
-
+    if (!form.startDate || !form.endDate || form.endDate < form.startDate) {
+      setTripFormError("A data de fim deve ser igual ou posterior à data de início.");
+      return;
+    }
     const currentTrip = editingTripId
       ? trips.find((trip) => trip.tripId === editingTripId)
       : undefined;
 
     if (editingTripId && !currentTrip) {
-      window.alert("Viagem nao encontrada para edicao.");
+      setTripFormError("Viagem não encontrada para edição.");
       return;
     }
 
+    savingTrip.current = true;
+    setIsSavingTrip(true);
+    setTripFormError("");
     try {
+      const routeLegs = form.routeLegs.map((leg, index) => {
+        const previous = currentTrip?.routeLegs?.find((item) => item.legId === leg.legId);
+        const legacy = Boolean(previous && !getMapsDirectionsUrl(previous) && previous.destination === leg.destination.trim());
+        const originCoordinates = readCoordinateDraft({ latitude: leg.originLatitude, longitude: leg.originLongitude }, `da origem do trecho ${index + 1}`, true);
+        return {
+          ...leg,
+          ...readCoordinateDraft(leg, `do destino do trecho ${index + 1}`, legacy),
+          originLatitude: originCoordinates.latitude,
+          originLongitude: originCoordinates.longitude,
+        };
+      });
+      const touristDestinations = isAdmin ? form.touristDestinations.map((place, index) => {
+        if (!place.name.trim() || !place.address.trim()) {
+          throw new Error(`Preencha o nome e o endereço do ponto turístico ${index + 1}.`);
+        }
+        const previous = currentTrip?.touristDestinations?.find((item) => item.destinationId === place.destinationId);
+        const legacy = Boolean(previous && !getMapsDirectionsUrl(previous) &&
+          previous.name === place.name.trim() && previous.address === place.address.trim());
+        return { ...place, ...readCoordinateDraft(place, `do ponto turístico ${index + 1}`, legacy) };
+      }) : undefined;
       await upsertTrip({
         ...(currentTrip ?? {}),
+        ...(auth?.mode === "admin" && form.sellerId ? { sellerId: form.sellerId } : {}),
         title: form.title.trim() || currentTrip?.title || `Viagem para ${destination}`,
         destination,
+        origin: origin || undefined,
         imageKey: currentTrip?.imageKey ?? "lisbon",
         startDate: form.startDate,
         endDate: form.endDate,
         status: form.status,
         clientId,
         clientName,
-        touristDestinations: form.touristDestinations,
+        touristDestinations,
+        routeLegs,
+        expectedUpdatedAt: form.expectedUpdatedAt,
       });
-      setIsFormOpen(false);
+      if (officeData) void refreshOffice();
+      closeTripForm(editingTripId ? "Viagem atualizada." : "Viagem cadastrada.");
     } catch (caughtError) {
-      window.alert(
-        caughtError instanceof Error ? caughtError.message : "Nao foi possivel salvar a viagem."
+      setTripFormError(
+        caughtError instanceof Error ? caughtError.message : "Não foi possível salvar a viagem."
       );
+    } finally {
+      savingTrip.current = false;
+      setIsSavingTrip(false);
     }
   };
 
@@ -677,18 +710,39 @@ export default function AdminTrips() {
 
   return (
     <div className="p-4 lg:p-8">
-      <div className="mb-6 flex items-center justify-between gap-3">
+      {scopedClientId ? (
+        <Link className="mb-4 inline-flex items-center gap-2 text-sm font-bold text-burgundy hover:underline" to={clientPath(scopedClientId)}>
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Voltar à ficha do cliente
+        </Link>
+      ) : null}
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-extrabold text-ink">Viagens</h1>
+          <h1 className="text-2xl font-extrabold text-ink">{scopedClient ? `Viagens de ${scopedClient.name}` : "Viagens"}</h1>
           <p className="mt-0.5 text-sm font-semibold text-muted">
-            {filtered.length} de {trips.length} viagens
+            {filtered.length} de {scopedTrips.length} viagens
           </p>
         </div>
-        <button className="btn-primary flex items-center gap-2 whitespace-nowrap" onClick={openNewTripForm}>
+        <button
+          className="btn-primary flex items-center gap-2 whitespace-nowrap disabled:opacity-60"
+          disabled={Boolean(scopedClientId && (!scopedClient || scopedClient.active === false))}
+          onClick={() => launchTripForm(undefined, scopedClient)}
+        >
           <Plus className="h-4 w-4" />
           Nova viagem
         </button>
       </div>
+
+      {scopedClientId && clientLoadError ? (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
+          <p>{clientLoadError}</p>
+          <button className="btn-secondary px-3 py-2" onClick={() => void refreshManagedClients()}>Tentar novamente</button>
+        </div>
+      ) : null}
+      {requestedTripId && scopedClient && !isLoading && !dataError && !requestedTrip ? (
+        <p className="mb-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800" role="alert">
+          A viagem solicitada não está disponível para este cliente.
+        </p>
+      ) : null}
 
       {isRemote && (isLoading || dataError) ? (
         <div className="mb-5 rounded-xl border border-line bg-white px-4 py-3 text-sm font-bold text-muted">
@@ -696,20 +750,26 @@ export default function AdminTrips() {
         </div>
       ) : null}
 
+      {tripFeedback ? (
+        <p className="mb-5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-900" role="status">{tripFeedback}</p>
+      ) : null}
+
       <div className="mb-5 flex flex-col gap-3 sm:flex-row">
         <div className="relative flex-1">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
           <input
+            aria-label="Buscar por viagem, destino, rota ou cliente"
             className="w-full rounded-xl border border-line bg-cream py-2.5 pl-9 pr-4 text-sm font-semibold text-ink placeholder:text-muted transition-colors focus:border-burgundy/40 focus:outline-none"
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Buscar destino ou cliente..."
-            type="text"
+            placeholder="Buscar por viagem, destino, rota ou cliente"
+            type="search"
             value={search}
           />
         </div>
         <div className="relative">
           <Filter className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
           <select
+            aria-label="Filtrar por status da viagem"
             className="cursor-pointer appearance-none rounded-xl border border-line bg-cream py-2.5 pl-9 pr-8 text-sm font-semibold text-ink transition-colors focus:border-burgundy/40 focus:outline-none"
             onChange={(event) => setFilter(event.target.value as TripStatus | "ALL")}
             value={filter}
@@ -728,7 +788,7 @@ export default function AdminTrips() {
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-line">
-              <th className="px-5 py-3 text-left font-extrabold label-row">Destino</th>
+              <th className="px-5 py-3 text-left font-extrabold label-row">Partida e destino final</th>
               <th className="px-5 py-3 text-left font-extrabold label-row">Cliente</th>
               <th className="px-5 py-3 text-left font-extrabold label-row">Período</th>
               <th className="px-5 py-3 text-left font-extrabold label-row">Duração</th>
@@ -748,7 +808,9 @@ export default function AdminTrips() {
                       <div className={`h-8 w-8 flex-shrink-0 rounded-lg bg-gradient-to-br ${getDestinationGradient(trip.imageKey)}`} />
                       <div>
                         <p className="font-bold text-ink">{trip.destination}</p>
+                        {trip.origin ? <p className="text-[11px] font-semibold text-muted">Saída de {trip.origin}</p> : null}
                         <p className="text-[11px] text-muted">{trip.title}</p>
+                        {trip.routeLegs?.length ? <p className="text-[11px] font-semibold text-muted">{trip.routeLegs.length} {trip.routeLegs.length === 1 ? "trecho" : "trechos"}</p> : null}
                       </div>
                     </div>
                   </td>
@@ -775,12 +837,18 @@ export default function AdminTrips() {
                       {tripDocuments.length} {tripDocuments.length === 1 ? "documento" : "documentos"}
                     </button>
                   </td>
-                  <td className="px-5 py-3.5 text-right">
+                  <td className="space-y-1 px-5 py-3.5 text-right">
                     <button
-                      className="text-[11px] font-extrabold text-burgundy hover:text-wine"
-                      onClick={() => openEditTripForm(trip)}
+                      className="block w-full text-right text-[11px] font-extrabold text-burgundy hover:underline"
+                      onClick={() => launchTripForm(trip, scopedClient)}
                     >
                       Editar
+                    </button>
+                    <button
+                      className="block w-full whitespace-nowrap text-right text-[11px] font-extrabold text-burgundy hover:underline"
+                      onClick={() => launchTripForm(trip, scopedClient, true)}
+                    >
+                      Editar rota
                     </button>
                   </td>
                 </tr>
@@ -806,6 +874,7 @@ export default function AdminTrips() {
                 <div className={`h-10 w-10 flex-shrink-0 rounded-xl bg-gradient-to-br ${getDestinationGradient(trip.imageKey)}`} />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-extrabold text-ink">{trip.destination}</p>
+                  {trip.origin ? <p className="mt-0.5 text-xs text-muted">Saída de {trip.origin}</p> : null}
                   <p className="text-[11px] font-semibold text-muted">{trip.clientName}</p>
                   <div className="mt-2 flex items-center justify-between">
                     <span className={`status-badge ${getStatusColors(trip.status)}`}>
@@ -822,9 +891,12 @@ export default function AdminTrips() {
                   <div className="mt-3 flex gap-3">
                     <button
                       className="text-[11px] font-extrabold text-burgundy"
-                      onClick={() => openEditTripForm(trip)}
+                      onClick={() => launchTripForm(trip, scopedClient)}
                     >
                       Editar
+                    </button>
+                    <button className="text-[11px] font-extrabold text-burgundy" onClick={() => launchTripForm(trip, scopedClient, true)}>
+                      Editar rota
                     </button>
                     <button
                       className="text-[11px] font-extrabold text-burgundy"
@@ -847,266 +919,263 @@ export default function AdminTrips() {
       </div>
 
       {isFormOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-ink/45 p-4 backdrop-blur-sm">
-          <div className="max-h-[calc(100vh-2rem)] supports-[height:100dvh]:max-h-[calc(100dvh-2rem)] w-full max-w-3xl overflow-y-auto overscroll-contain rounded-2xl bg-porcelain p-5 shadow-hero">
-            <div className="mb-4">
-              <h2 className="text-lg font-extrabold text-ink">
+        <dialog
+          aria-labelledby="trip-form-title"
+          className="max-h-[calc(100dvh-2rem)] w-[calc(100%_-_2rem)] max-w-4xl overflow-hidden rounded-2xl bg-porcelain p-0 text-ink shadow-hero backdrop:bg-ink/45 backdrop:backdrop-blur-sm"
+          onCancel={(event) => {
+            event.preventDefault();
+            if (!savingTrip.current) closeTripForm();
+          }}
+          ref={tripDialog}
+        >
+          <form className="flex max-h-[calc(100dvh-2rem)] flex-col" onSubmit={(event) => { event.preventDefault(); void saveTrip(); }}>
+            <header className="shrink-0 border-b border-line px-5 py-4">
+              <h2 className="text-lg font-extrabold text-ink" id="trip-form-title">
                 {editingTripId ? "Editar viagem" : "Nova viagem"}
               </h2>
-              <p className="mt-1 text-xs font-semibold text-muted">
-                Gerencie os pontos turísticos que o cliente verá no Roteiro do app.
-              </p>
-            </div>
+            </header>
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="sm:col-span-2">
-                <span className="label-row">Destino</span>
-                <input
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  onChange={(event) => setForm((current) => ({ ...current, destination: event.target.value }))}
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4">
+              <fieldset className="grid min-w-0 content-start gap-3 sm:grid-cols-2" disabled={isSavingTrip}>
+                <CityAutocomplete
+                  label="Local de partida"
+                  onChange={(origin) => setForm((current) => ({ ...current, origin }))}
+                  placeholder="Ex.: Recife, PE"
+                  required={!editingTripId || Boolean(form.origin)}
+                  value={form.origin}
+                />
+                <CityAutocomplete
+                  label="Destino final"
+                  onChange={(destination) => setForm((current) => ({ ...current, destination }))}
+                  placeholder="Ex.: Lisboa, Portugal"
+                  required
                   value={form.destination}
                 />
-              </label>
-              <label className="sm:col-span-2">
-                <span className="label-row">Título</span>
-                <input
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))}
-                  value={form.title}
-                />
-              </label>
-              <label className="sm:col-span-2">
-                <span className="label-row">Cliente</span>
-                <select
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  disabled={isLoadingClients || selectableClients.length === 0}
-                  onChange={(event) => {
-                    const client = selectableClients.find((candidate) => candidate.clientId === event.target.value);
-                    setForm((current) => ({
-                      ...current,
-                      clientId: client?.clientId ?? "",
-                      clientName: client?.name ?? "",
-                    }));
-                  }}
-                  required
-                  value={form.clientId}
-                >
-                  <option value="" disabled>
-                    {isLoadingClients ? "Carregando clientes..." : "Selecione um cliente"}
-                  </option>
-                  {form.clientId && !selectableClients.some((client) => client.clientId === form.clientId) ? (
-                    <option value={form.clientId}>{form.clientName || form.clientId} — vínculo atual</option>
-                  ) : null}
-                  {selectableClients.map((client) => (
-                    <option key={client.clientId} value={client.clientId}>
-                      {client.name}{client.email ? ` (${client.email})` : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="sm:col-span-2">
-                <span className="label-row">Identificador do cliente</span>
-                <p className="mt-1 break-all rounded-xl border border-line bg-beige/50 px-3 py-2 text-xs font-semibold text-muted">
-                  {form.clientId || "Será preenchido ao selecionar o cliente"}
-                </p>
-                {clientLoadError ? (
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-burgundy" role="alert">
-                    <span>{clientLoadError}</span>
-                    <button className="underline" onClick={() => void refreshManagedClients()}>
-                      Tentar novamente
-                    </button>
-                  </div>
-                ) : auth?.mode === "seller" && selectableClients.length === 0 ? (
-                  <p className="mt-1 text-[11px] font-semibold text-muted">
-                    Sua carteira ainda não tem viagens vinculadas a clientes. Peça a um administrador para vincular a primeira viagem.
-                  </p>
-                ) : auth?.mode === "admin" && isRemote && !isLoadingClients && selectableClients.length === 0 ? (
-                  <p className="mt-1 text-[11px] font-semibold text-muted">
-                    Cadastre um cliente antes de criar uma viagem.
-                  </p>
-                ) : null}
-              </label>
-              <label>
-                <span className="label-row">Início</span>
-                <input
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  onChange={(event) => setForm((current) => ({ ...current, startDate: event.target.value }))}
-                  type="date"
-                  value={form.startDate}
-                />
-              </label>
-              <label>
-                <span className="label-row">Fim</span>
-                <input
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  onChange={(event) => setForm((current) => ({ ...current, endDate: event.target.value }))}
-                  type="date"
-                  value={form.endDate}
-                />
-              </label>
-              <label className="sm:col-span-2">
-                <span className="label-row">Status</span>
-                <select
-                  className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                  onChange={(event) =>
-                    setForm((current) => ({ ...current, status: event.target.value as TripStatus }))
-                  }
-                  value={form.status}
-                >
-                  {ALL_STATUSES.map((status) => (
-                    <option key={status} value={status}>
-                      {getStatusLabel(status)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <section className="sm:col-span-2 rounded-2xl border border-line bg-white/70 p-4">
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-extrabold text-ink">Destinos turísticos</h3>
-                    <p className="mt-1 text-xs font-semibold text-muted">
-                      Adicione nome e endereço. Coordenadas são opcionais e abrem o ponto exato no mapa.
+                <label className="sm:col-span-2">
+                  <span className="label-row">Título</span>
+                  <input
+                    className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
+                    maxLength={180}
+                    onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))}
+                    value={form.title}
+                  />
+                </label>
+                {auth?.mode === "admin" && officeData ? <label className="sm:col-span-2"><span className="label-row">Responsável pela viagem</span><select aria-label="Responsável pela viagem" className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold" onChange={(event) => setForm((current) => ({ ...current, sellerId: event.target.value }))} value={form.sellerId}><option value="" disabled={Boolean(editingTripId && form.sellerId)}>Sem responsável definido</option>{officeData.crm.members.map((member) => <option key={member.userId} value={member.userId}>{member.name}</option>)}</select><p className="mt-1 text-xs leading-6 text-muted">Ao transferir, oportunidades, vendas, financeiro e pendências vinculadas acompanham o responsável.</p></label> : null}
+                <div className="sm:col-span-2">
+                  {scopedClientId || (editingTripId && trips.find((trip) => trip.tripId === editingTripId)?.buyerContactId && !form.clientId) ? (
+                    <>
+                      <p className="label-row">Cliente</p>
+                      <p className="mt-1 break-words rounded-xl border border-line bg-beige/50 px-3 py-2 text-sm font-semibold text-ink">
+                        {form.clientName || scopedClient?.name}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <label htmlFor="trip-client" className="label-row">Cliente</label>
+                      <select
+                        className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
+                        disabled={isLoadingClients || (selectableClients.length === 0 && !form.clientId)}
+                        id="trip-client"
+                        onChange={(event) => {
+                          const client = selectableClients.find((candidate) => candidate.clientId === event.target.value);
+                          setForm((current) => ({
+                            ...current,
+                            clientId: client?.clientId ?? "",
+                            clientName: client?.name ?? "",
+                          }));
+                        }}
+                        required
+                        value={form.clientId}
+                      >
+                        <option value="" disabled>
+                          {isLoadingClients ? "Carregando clientes..." : "Selecione um cliente"}
+                        </option>
+                        {form.clientId && !selectableClients.some((client) => client.clientId === form.clientId) ? (
+                          <option value={form.clientId}>{form.clientName || form.clientId} (vínculo atual)</option>
+                        ) : null}
+                        {selectableClients.filter((client) => client.active !== false || client.clientId === form.clientId).map((client) => (
+                          <option key={client.clientId} value={client.clientId}>
+                            {client.name}{client.email ? ` (${client.email})` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+                  {clientLoadError ? (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-burgundy" role="alert">
+                      <span>{clientLoadError}</span>
+                      <button className="underline" onClick={() => void refreshManagedClients()} type="button">
+                        Tentar novamente
+                      </button>
+                    </div>
+                  ) : auth?.mode === "seller" && selectableClients.length === 0 ? (
+                    <p className="mt-1 text-[11px] font-semibold text-muted">
+                      Sua carteira ainda não tem viagens vinculadas a clientes. Peça a um administrador para vincular a primeira viagem.
                     </p>
-                  </div>
-                  {isAdmin ? (
-                    <button
-                      className="btn-secondary flex items-center gap-2"
-                      disabled={form.touristDestinations.length >= 50}
-                      onClick={() =>
-                        setForm((current) => ({
-                          ...current,
-                          touristDestinations: [
-                            ...current.touristDestinations,
-                            createTouristDestination(),
-                          ],
-                        }))
-                      }
-                      type="button"
-                    >
-                      <Plus className="h-4 w-4" />
-                      Adicionar ponto
-                    </button>
+                  ) : auth?.mode === "admin" && isRemote && !isLoadingClients && selectableClients.length === 0 ? (
+                    <p className="mt-1 text-[11px] font-semibold text-muted">
+                      Cadastre um cliente antes de criar uma viagem.
+                    </p>
                   ) : null}
                 </div>
-
-                {form.touristDestinations.length > 0 ? (
-                  <div className="space-y-3">
-                    {form.touristDestinations.map((destination, index) => (
-                      <div
-                        className="rounded-xl border border-line bg-porcelain p-3"
-                        key={destination.destinationId}
-                      >
-                        <div className="mb-3 flex items-center justify-between gap-3">
-                          <p className="text-xs font-extrabold text-burgundy">
-                            Ponto turístico {index + 1}
-                          </p>
-                          {isAdmin ? (
-                            <button
-                              aria-label={`Remover ponto turístico ${destination.name || index + 1}`}
-                              className="rounded-lg p-2 text-muted transition hover:bg-red-50 hover:text-red-700"
-                              onClick={() =>
-                                setForm((current) => ({
-                                  ...current,
-                                  touristDestinations: current.touristDestinations.filter(
-                                    (candidate) => candidate.destinationId !== destination.destinationId,
-                                  ),
-                                }))
-                              }
-                              type="button"
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </button>
-                          ) : null}
-                        </div>
-                        <div className="grid gap-3 sm:grid-cols-2">
-                          <label>
-                            <span className="label-row">Nome do local</span>
-                            <input
-                              className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                              onChange={(event) =>
-                                updateTouristDestination(destination.destinationId, {
-                                  name: event.currentTarget.value,
-                                })
-                              }
-                              readOnly={!isAdmin}
-                              value={destination.name}
-                            />
-                          </label>
-                          <label className="sm:col-span-2">
-                            <span className="label-row">Endereço completo</span>
-                            <input
-                              className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                              onChange={(event) =>
-                                updateTouristDestination(destination.destinationId, {
-                                  address: event.currentTarget.value,
-                                })
-                              }
-                              readOnly={!isAdmin}
-                              value={destination.address}
-                            />
-                          </label>
-                          <label>
-                            <span className="label-row">Latitude (opcional)</span>
-                            <input
-                              className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                              max="90"
-                              min="-90"
-                              onChange={(event) =>
-                                updateTouristDestination(destination.destinationId, {
-                                  latitude:
-                                    event.currentTarget.value === ""
-                                      ? undefined
-                                      : event.currentTarget.valueAsNumber,
-                                })
-                              }
-                              readOnly={!isAdmin}
-                              step="any"
-                              type="number"
-                              value={destination.latitude ?? ""}
-                            />
-                          </label>
-                          <label>
-                            <span className="label-row">Longitude (opcional)</span>
-                            <input
-                              className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
-                              max="180"
-                              min="-180"
-                              onChange={(event) =>
-                                updateTouristDestination(destination.destinationId, {
-                                  longitude:
-                                    event.currentTarget.value === ""
-                                      ? undefined
-                                      : event.currentTarget.valueAsNumber,
-                                })
-                              }
-                              readOnly={!isAdmin}
-                              step="any"
-                              type="number"
-                              value={destination.longitude ?? ""}
-                            />
-                          </label>
-                        </div>
-                      </div>
+                <DateField label="Início" onChange={(startDate) => setForm((current) => ({
+                  ...current,
+                  startDate,
+                  endDate: startDate && current.endDate && current.endDate < startDate ? startDate : current.endDate,
+                }))} required value={form.startDate} />
+                <DateField label="Fim" min={form.startDate || undefined} onChange={(endDate) => setForm((current) => ({ ...current, endDate }))} required value={form.endDate} />
+                <div className="sm:col-span-2">
+                  <label className="label-row" htmlFor="trip-status">Status</label>
+                  <select
+                    className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
+                    id="trip-status"
+                    onChange={(event) =>
+                      setForm((current) => ({ ...current, status: event.target.value as TripStatus }))
+                    }
+                    value={form.status}
+                  >
+                    {ALL_STATUSES.map((status) => (
+                      <option key={status} value={status}>
+                        {getStatusLabel(status)}
+                      </option>
                     ))}
+                  </select>
+                </div>
+                <TripRouteFields
+                  origin={form.origin}
+                  legs={form.routeLegs}
+                  startDate={form.startDate}
+                  endDate={form.endDate}
+                  onChange={(routeLegs) => setForm((current) => {
+                    if (editingTripId) return { ...current, routeLegs };
+                    const dates = routeLegs.flatMap((leg) => leg.date ? [leg.date] : []);
+                    const starts = [current.startDate, ...dates].filter(Boolean).sort();
+                    const ends = [current.endDate, ...dates].filter(Boolean).sort();
+                    return {
+                      ...current,
+                      routeLegs,
+                      startDate: starts[0] ?? "",
+                      endDate: ends[ends.length - 1] ?? "",
+                    };
+                  })}
+                />
+                <section aria-labelledby="trip-tourist-points" className="sm:col-span-2 rounded-2xl border border-line bg-white/70 p-4">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-ink" id="trip-tourist-points">Destinos turísticos</h3>
+                      <p className="mt-1 text-xs font-semibold text-muted">
+                        Cadastre as coordenadas de cada ponto para o viajante abrir a rota no Maps.
+                      </p>
+                    </div>
+                    {isAdmin ? (
+                      <button
+                        className="btn-secondary flex items-center gap-2"
+                        disabled={form.touristDestinations.length >= 50}
+                        onClick={() =>
+                          setForm((current) => ({
+                            ...current,
+                            touristDestinations: [
+                              ...current.touristDestinations,
+                              createTouristDestination(),
+                            ],
+                          }))
+                        }
+                        type="button"
+                      >
+                        <Plus className="h-4 w-4" />
+                        Adicionar ponto
+                      </button>
+                    ) : null}
                   </div>
-                ) : (
-                  <p className="rounded-xl bg-porcelain px-3 py-4 text-center text-sm font-semibold text-muted">
-                    Nenhum ponto turístico cadastrado para esta viagem.
-                  </p>
-                )}
-              </section>
+
+                  {form.touristDestinations.length > 0 ? (
+                    <div className="space-y-3">
+                      {form.touristDestinations.map((destination, index) => (
+                        <div
+                          className="rounded-xl border border-line bg-porcelain p-3"
+                          key={destination.destinationId}
+                        >
+                          <div className="mb-3 flex items-center justify-between gap-3">
+                            <p className="text-xs font-extrabold text-burgundy">
+                              Ponto turístico {index + 1}
+                            </p>
+                            {isAdmin ? (
+                              <button
+                                aria-label={`Remover ponto turístico ${destination.name || index + 1}`}
+                                className="rounded-lg p-2 text-muted transition hover:bg-red-50 hover:text-red-700"
+                                onClick={() =>
+                                  setForm((current) => ({
+                                    ...current,
+                                    touristDestinations: current.touristDestinations.filter(
+                                      (candidate) => candidate.destinationId !== destination.destinationId,
+                                    ),
+                                  }))
+                                }
+                                type="button"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            ) : null}
+                          </div>
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <label>
+                              <span className="label-row">Nome do local</span>
+                              <input
+                                className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
+                                onChange={(event) =>
+                                  updateTouristDestination(destination.destinationId, {
+                                    name: event.currentTarget.value,
+                                  })
+                                }
+                                readOnly={!isAdmin}
+                                value={destination.name}
+                              />
+                            </label>
+                            <label className="sm:col-span-2">
+                              <span className="label-row">Endereço completo</span>
+                              <input
+                                className="mt-1 w-full rounded-xl border border-line bg-white px-3 py-2 text-sm font-semibold text-ink outline-none focus:border-burgundy/40"
+                                onChange={(event) =>
+                                  updateTouristDestination(destination.destinationId, {
+                                    address: event.currentTarget.value,
+                                  })
+                                }
+                                readOnly={!isAdmin}
+                                value={destination.address}
+                              />
+                            </label>
+                            <TripCoordinatesFields
+                              className="sm:col-span-2"
+                              value={destination}
+                              readOnly={!isAdmin}
+                              onChange={(change) => updateTouristDestination(destination.destinationId, change)}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="rounded-xl bg-porcelain px-3 py-4 text-center text-sm font-semibold text-muted">
+                      Nenhum ponto turístico cadastrado para esta viagem.
+                    </p>
+                  )}
+                </section>
+              </fieldset>
             </div>
 
-            <div className="mt-5 flex justify-end gap-2">
-              <button className="btn-secondary" onClick={() => setIsFormOpen(false)}>
-                Cancelar
-              </button>
-              <button className="btn-primary" onClick={saveTrip}>
-                Salvar
-              </button>
-            </div>
-          </div>
-        </div>
+            <footer className="shrink-0 border-t border-line px-5 py-3">
+              {tripFormError ? <p className="mb-3 rounded-xl bg-red-50 p-3 text-sm text-red-800" role="alert">{tripFormError}</p> : null}
+              <div className="flex justify-end gap-2">
+                <button className="btn-secondary" disabled={isSavingTrip} onClick={() => closeTripForm()} type="button">
+                  Cancelar
+                </button>
+                <button className="btn-primary disabled:opacity-60" disabled={isSavingTrip || isLoading} type="submit">
+                  {isSavingTrip ? "Salvando…" : "Salvar"}
+                </button>
+              </div>
+            </footer>
+          </form>
+        </dialog>
       ) : null}
 
       {documentTrip ? (

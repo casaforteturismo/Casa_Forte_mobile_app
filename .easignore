@@ -1,6 +1,7 @@
 # Only the independent mobile package is needed by EAS Build.
 /*
-!/mobile/
+# No trailing slash: EAS on Windows checks the directory path without it.
+!/mobile
 
 # Keep local configuration, dependencies and generated files out of the archive.
 # These exclusions mirror .gitignore because EAS replaces it with this file.

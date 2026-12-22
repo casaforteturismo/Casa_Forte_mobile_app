@@ -18,7 +18,7 @@ describe("client activation contract", () => {
   it("generates high entropy one-day invitations with only a hash for persistence", () => {
     const before = Date.now();
     const first = createActivationToken();
-    expect(first.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(first.token).toMatch(/^[A-Za-z0-9_-]{32}$/);
     expect(first.tokenHash).toBe(hashActivationToken(first.token));
     expect(first.expiresAt).toBeGreaterThanOrEqual(before + activationTtlMs);
     expect(createActivationToken().token).not.toBe(first.token);

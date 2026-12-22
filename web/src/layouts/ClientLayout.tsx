@@ -1,6 +1,6 @@
 import { Outlet, NavLink, useNavigate } from "react-router-dom";
 import { Bell, FileText, Home, LogOut, MapPin, Menu, Plane, User, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useAuth } from "../App";
 import brandSymbol from "../assets/brand/casa-forte-symbol.png";
 import { openConsultantWhatsApp } from "../utils/browserActions";
@@ -11,6 +11,10 @@ import {
   isClientVisibleTrip,
 } from "../mock";
 import { usePortalData } from "../data/PortalDataContext";
+import { useAgency } from "../data/AgencyContext";
+import { officeApi } from "../services/officeApi";
+import { env } from "../config/env";
+import type { InboxNotification } from "../services/generated/office";
 
 const NAV_ITEMS = [
   { to: "/client", label: "Início", icon: Home, end: true },
@@ -26,11 +30,20 @@ export default function ClientLayout() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [readNotificationIds, setReadNotificationIds] = useState<string[]>([]);
+  const [inbox, setInbox] = useState<InboxNotification[]>([]);
+  const { agency } = useAgency();
+  useEffect(() => {
+    if (!auth?.accessToken || env.authProvider !== "local") return;
+    let active = true;
+    const refresh = async () => { try { const result = await officeApi.notifications(auth.accessToken!); if (active) { setInbox(result.notifications); setReadNotificationIds(result.notifications.filter((item) => item.readAt).map((item) => item.notificationId)); } } catch { /* Keep the last inbox while reconnecting. */ } };
+    void refresh(); const interval = window.setInterval(() => void refresh(), 30_000);
+    return () => { active = false; clearInterval(interval); };
+  }, [auth?.accessToken]);
 
   const firstName = auth?.username.split(" ")[0] ?? "Cliente";
   const clientTrips = useMemo(
     () =>
-      trips.filter((trip) => trip.clientId === auth?.clientId && isClientVisibleTrip(trip)),
+      trips.filter((trip) => (Boolean(auth?.accessToken) || trip.clientId === auth?.clientId) && isClientVisibleTrip(trip)),
     [auth?.clientId, trips]
   );
   const nextTrip =
@@ -41,7 +54,7 @@ export default function ClientLayout() {
   const availableDocuments = documents.filter(
     (document) => clientTripIds.includes(document.tripId) && document.status === "AVAILABLE"
   );
-  const notifications = [
+  const fallbackNotifications = [
     ...(nextTrip
       ? [
           {
@@ -78,6 +91,7 @@ export default function ClientLayout() {
         ]
       : []),
   ];
+  const notifications = env.authProvider === "local" ? inbox.map((item) => ({ id: item.notificationId, title: item.title, description: item.message, label: item.kind === "DOCUMENT" ? "Documento" : item.kind === "POST_SALE" ? "Sua opinião" : "Viagem", to: item.tripId ? `/client/trips/${encodeURIComponent(item.tripId)}` : "/client/trips" })) : fallbackNotifications;
   const hasUnreadNotifications = notifications.some(
     (notification) => !readNotificationIds.includes(notification.id)
   );
@@ -95,12 +109,14 @@ export default function ClientLayout() {
     }`;
 
   const openNotification = (id: string, to: string) => {
+    if (auth?.accessToken && env.authProvider === "local") void officeApi.readNotifications(auth.accessToken, { notificationId: id }).catch(() => {});
     setReadNotificationIds((current) => Array.from(new Set([...current, id])));
     setNotificationsOpen(false);
     navigate(to);
   };
 
   const markNotificationsAsRead = () => {
+    if (auth?.accessToken && env.authProvider === "local") void officeApi.readNotifications(auth.accessToken, { all: true }).catch(() => {});
     setReadNotificationIds(notifications.map((notification) => notification.id));
   };
 
@@ -109,7 +125,7 @@ export default function ClientLayout() {
       <aside className="hidden min-h-0 w-72 flex-shrink-0 flex-col border-r border-line bg-porcelain/92 shadow-card lg:flex">
         <div className="border-b border-line px-6 py-5">
           <button className="flex items-center gap-3 text-left" onClick={() => navigate("/client")}>
-            <img alt="Casa Forte Turismo" className="h-10 w-12 object-contain" src={brandSymbol} />
+            <img alt={agency.companyName} className="h-10 w-12 object-contain" src={agency.logoUrl || brandSymbol} />
             <span>
               <span className="block text-sm font-black leading-none text-ink">Casa Forte</span>
               <span className="mt-1 block text-[11px] font-bold text-muted">Portal de viagem</span>

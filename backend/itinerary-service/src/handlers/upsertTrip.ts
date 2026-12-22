@@ -5,7 +5,9 @@ import { z } from "zod";
 import { authenticate, hasRole } from "../auth/cognitoAuth.js";
 import { dynamo } from "../data/dynamo.js";
 import { resolveDestinationImage } from "../domain/destinationImages.js";
-import { touristDestinationsSchema } from "../domain/touristDestinations.js";
+import { touristDestinationsSchema, validateTouristCoordinates } from "../domain/touristDestinations.js";
+import { nextTripUpdateTime, parseTripRoute, tripEditConflict } from "../domain/tripRoute.js";
+import { validateTripPeriod } from "../domain/tripDates.js";
 import { toTripDto, type Trip, type TripStatus } from "../domain/trips.js";
 import { config } from "../shared/config.js";
 import { created, errorResponse, HttpError, ok } from "../shared/http.js";
@@ -25,7 +27,10 @@ const upsertTripSchema = z.object({
   tripId: z.string().trim().min(1).max(80).optional(),
   title: z.string().trim().min(1).max(180),
   destination: z.string().trim().min(1).max(180),
+  origin: z.string().trim().min(1).max(180).optional(),
   touristDestinations: touristDestinationsSchema.optional(),
+  routeLegs: z.unknown().optional(),
+  expectedUpdatedAt: z.string().max(40).optional(),
   destinationImageKey: optionalText,
   imageKey: optionalText,
   imageUrl: z.string().trim().url().optional(),
@@ -111,12 +116,13 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
     }
 
     const payload = upsertTripSchema.parse(parseJsonBody(event.body));
-    const now = new Date().toISOString();
+    validateTripPeriod(payload.startDate, payload.endDate);
     const tripId = payload.tripId ?? ulid();
     const existingTrip = payload.tripId
       ? ((await dynamo.send(
           new GetCommand({
             TableName: config.tableName,
+            ConsistentRead: true,
             Key: {
               PK: `TRIP#${tripId}`,
               SK: "META"
@@ -160,6 +166,19 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
       throw new HttpError(403, "Seller cannot assign trips to another seller");
     }
 
+    if (payload.expectedUpdatedAt !== undefined && payload.expectedUpdatedAt !== existingTrip?.updatedAt) {
+      throw tripEditConflict();
+    }
+    const previousRoute = existingTrip?.routeLegs ?? [];
+    const periodChanged = existingTrip && (existingTrip.startDate !== payload.startDate || existingTrip.endDate !== payload.endDate);
+    const routeLegs = payload.routeLegs !== undefined || periodChanged
+      ? parseTripRoute(payload.routeLegs === undefined ? previousRoute : payload.routeLegs, payload.startDate, payload.endDate, previousRoute)
+      : previousRoute;
+    if (hasRole(user, "ADMIN") && payload.touristDestinations) {
+      validateTouristCoordinates(payload.touristDestinations, existingTrip?.touristDestinations);
+    }
+    const now = nextTripUpdateTime(existingTrip?.updatedAt);
+
     const trip: Trip = {
       PK: `TRIP#${tripId}`,
       SK: "META",
@@ -167,6 +186,8 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
       tripId,
       title: payload.title,
       destination: payload.destination,
+      origin: payload.origin ?? existingTrip?.origin,
+      routeLegs,
       touristDestinations: hasRole(user, "ADMIN")
         ? payload.touristDestinations ?? existingTrip?.touristDestinations ?? []
         : existingTrip?.touristDestinations ?? [],
@@ -233,7 +254,13 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
     await dynamo.send(
       new PutCommand({
         TableName: config.tableName,
-        Item: trip
+        Item: trip,
+        ...(existingTrip?.updatedAt ? {
+          ConditionExpression: "updatedAt = :updatedAt",
+          ExpressionAttributeValues: { ":updatedAt": existingTrip.updatedAt }
+        } : {
+          ConditionExpression: existingTrip ? "attribute_exists(PK) AND attribute_not_exists(updatedAt)" : "attribute_not_exists(PK)"
+        })
       })
     );
 
@@ -241,6 +268,9 @@ export const handler = async (event: APIGatewayProxyEventV2) => {
 
     return payload.tripId ? ok(response, requestId) : created(response, requestId);
   } catch (error) {
+    if (error instanceof Error && error.name === "ConditionalCheckFailedException") {
+      return errorResponse(tripEditConflict(), requestId);
+    }
     if (error instanceof z.ZodError) {
       return errorResponse(new HttpError(400, "Invalid request payload", error.flatten()), requestId);
     }

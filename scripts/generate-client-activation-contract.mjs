@@ -5,12 +5,14 @@ import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const schema = JSON.parse(readFileSync(resolve(root, "contracts/client-activation.schema.json"), "utf8"));
 const typeOf = (value) => {
+  if (value.$ref?.startsWith("#/$defs/")) return value.$ref.slice("#/$defs/".length);
   if (value.enum) return value.enum.map((entry) => JSON.stringify(entry)).join(" | ");
   if (value.type === "object") {
     return `{\n${Object.entries(value.properties).map(([key, property]) =>
       `  ${key}${value.required?.includes(key) ? "" : "?"}: ${typeOf(property)};`
     ).join("\n")}\n}`;
   }
+  if (value.type === "integer") return "number";
   if (["string", "boolean", "number"].includes(value.type)) return value.type;
   throw new Error(`Unsupported contract schema type: ${value.type}`);
 };

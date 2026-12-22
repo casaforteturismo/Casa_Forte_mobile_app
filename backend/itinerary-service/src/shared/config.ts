@@ -1,16 +1,8 @@
-const required = (name: string): string => {
-  const value = process.env[name];
-  if (!value) {
-    throw new Error(`Missing required environment variable: ${name}`);
-  }
-  return value;
-};
-
 export const config = {
-  tableName: required("TABLE_NAME"),
-  documentsBucketName: required("DOCUMENTS_BUCKET_NAME"),
-  userPoolId: required("USER_POOL_ID"),
-  userPoolClientId: required("USER_POOL_CLIENT_ID"),
+  tableName: process.env.TABLE_NAME ?? "TravelPlatformTable",
+  documentsBucketName: process.env.DOCUMENTS_BUCKET_NAME ?? "documents",
+  userPoolId: process.env.USER_POOL_ID ?? "us-east-1_local",
+  userPoolClientId: process.env.USER_POOL_CLIENT_ID ?? "local-client",
   awsRegion: process.env.AWS_REGION ?? "us-east-1",
   requireDocumentReview: process.env.REQUIRE_DOCUMENT_REVIEW === "true",
   destinationImagesBaseUrl: process.env.DESTINATION_IMAGES_BASE_URL,

@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const mailer = vi.hoisted(() => ({
-  sendActivationEmail: vi.fn<(input: { email: string; name: string; activationUrl: string; expiresAt: number }) => Promise<void>>().mockResolvedValue(undefined),
+  sendActivationEmail: vi.fn<(input: { email: string; name: string; activationUrl: string; temporaryPassword: string }) => Promise<void>>().mockResolvedValue(undefined),
   assertActivationEmailConfigured: vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
 }));
 vi.mock("../src/services/activationEmail.js", () => mailer);
@@ -16,6 +16,8 @@ const adminEmail = "admin.local@example.test";
 const adminPassword = "StrongLocalAdmin#2026";
 process.env.LOCAL_DATA_DIR = join(root, "data");
 process.env.LOCAL_API_PORT = "0";
+delete process.env.APP_HOSTING_MODE;
+delete process.env.PORT;
 process.env.LOCAL_API_HOST = "127.0.0.1";
 process.env.LOCAL_BOOTSTRAP_ADMIN_EMAIL = adminEmail;
 process.env.LOCAL_BOOTSTRAP_ADMIN_PASSWORD = adminPassword;
@@ -26,6 +28,7 @@ process.env.CLIENT_ACTIVATION_BASE_URL = "https://portal.example.test";
 const localServer = await import("../src/local-server.js");
 const { server, startLocalServer, readBodyBuffer, extractMultipartPdf, isPdfFile } = localServer;
 let baseUrl = "";
+let fixtureClientId = "";
 
 const post = (path: string, token: string, body?: unknown) =>
   fetch(`${baseUrl}${path}`, {
@@ -57,7 +60,7 @@ const createTrip = async (token: string, input: Record<string, unknown> = {}) =>
   const response = await post("/trips", token, {
     title: "Viagem de teste",
     destination: "Lisboa",
-    clientId: "client_test",
+    clientId: fixtureClientId,
     startDate: "2026-09-11",
     endDate: "2026-09-18",
     status: "CONFIRMED",
@@ -73,6 +76,9 @@ describe("local server", () => {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Server did not bind to a TCP port");
     baseUrl = `http://127.0.0.1:${address.port}`;
+    const auth = await login(adminEmail, adminPassword);
+    const created = await post("/users", auth.accessToken!, { name: "Cliente dos testes de viagem", email: "trip-fixture@example.test", role: "CLIENT" });
+    fixtureClientId = (await created.json()).data.user.userId;
   });
 
   afterAll(async () => {
@@ -107,6 +113,11 @@ describe("local server", () => {
       headers: { authorization: `Bearer ${adminLogin.accessToken}` }
     });
     expect(revoked.status).toBe(401);
+  });
+
+  it("uses the platform port and all-interface listener only in explicit hosted mode", async () => {
+    expect(process.env.APP_HOSTING_MODE).toBeUndefined();
+    expect(process.env.LOCAL_API_PORT).toBe("0");
   });
 
   it("rejects JSON bodies over the configured limit", async () => {
@@ -171,6 +182,48 @@ describe("local server", () => {
     expect(itineraryBody.data?.itineraryId).toBeTruthy();
   });
 
+  it("validates and updates the ordered route through the same trip endpoint", async () => {
+    const { accessToken } = await login(adminEmail, adminPassword);
+    for (const period of [
+      { startDate: "2027-02-29", endDate: "2027-03-01" },
+      { startDate: "2028-05-04", endDate: "2028-05-03" },
+      { startDate: "0000-01-01", endDate: "2028-05-03" }
+    ]) {
+      expect((await createTrip(accessToken!, period)).response.status).toBe(400);
+    }
+    const outbound = { legId: "ida", origin: "Recife", destination: "Lisboa", transport: "FLIGHT", date: "2026-09-11", latitude: 38.7742, longitude: -9.1357, originLatitude: -8.0585, originLongitude: -34.8848 };
+    const onward = { legId: "trem", origin: "Lisboa", destination: "Porto", transport: "TRAIN", date: "2026-09-16", latitude: 41.1523, longitude: -8.5854 };
+    expect((await createTrip(accessToken!, { routeLegs: [{ ...outbound, latitude: undefined }] })).response.status).toBe(400);
+    expect((await createTrip(accessToken!, { routeLegs: [{ ...outbound, latitude: 91 }] })).response.status).toBe(400);
+    expect((await createTrip(accessToken!, { routeLegs: [{ ...outbound, originLatitude: 91 }] })).response.status).toBe(400);
+    expect((await createTrip(accessToken!, { routeLegs: [{ ...outbound, originLongitude: 181 }] })).response.status).toBe(400);
+    expect((await createTrip(accessToken!, { routeLegs: [{ ...outbound, originLongitude: undefined }] })).response.status).toBe(400);
+    const museum = { destinationId: "museu", name: "Museu de Lisboa", address: "Lisboa, Portugal" };
+    expect((await createTrip(accessToken!, { touristDestinations: [museum] })).response.status).toBe(400);
+    expect((await createTrip(accessToken!, { routeLegs: [{ ...outbound, date: "2026-09-09" }] })).response.status).toBe(400);
+    expect((await createTrip(accessToken!, { routeLegs: [outbound, outbound] })).response.status).toBe(400);
+    expect((await createTrip(accessToken!, { routeLegs: [{ ...outbound, time: "25:00" }] })).response.status).toBe(400);
+
+    const touristDestinations = [{ ...museum, latitude: 38.629, longitude: -9.191 }];
+    const { tripId, response } = await createTrip(accessToken!, { routeLegs: [outbound, onward], touristDestinations });
+    expect(response.status).toBe(201);
+    const { trips } = (await fetch(`${baseUrl}/trips`, {
+      headers: { authorization: `Bearer ${accessToken}` }
+    }).then((result) => result.json())).data;
+    const saved = trips.find((trip: { tripId: string }) => trip.tripId === tripId);
+    expect(saved.routeLegs).toEqual([outbound, onward]);
+    expect(saved.touristDestinations).toEqual(touristDestinations);
+
+    expect((await createTrip(accessToken!, { tripId, endDate: "2026-09-13" })).response.status).toBe(400);
+    const update = await createTrip(accessToken!, { tripId, routeLegs: [onward, outbound], expectedUpdatedAt: saved.updatedAt });
+    expect(update.response.status).toBe(200);
+    expect((await createTrip(accessToken!, { tripId, routeLegs: [], expectedUpdatedAt: saved.updatedAt })).response.status).toBe(409);
+    const clearRoute = await post("/trips", accessToken!, {
+      ...saved, routeLegs: []
+    });
+    expect((await clearRoute.json()).data.trip.routeLegs).toEqual([]);
+  });
+
   it("requires administrator approval for uploaded documents when review is enabled", async () => {
     const { accessToken: adminToken } = await login(adminEmail, adminPassword);
     const pdf = Buffer.from("%PDF-1.7\nhello\n%%EOF");
@@ -232,7 +285,13 @@ describe("local server", () => {
     expect(secondClientsPage.status).toBe(200);
     expect(secondClientsBody.data?.users).toHaveLength(1);
     expect(secondClientsBody.data?.users?.[0]?.userId).not.toBe(firstClientsBody.data?.users?.[0]?.userId);
-    expect(secondClientsBody.data?.nextToken).toBeUndefined();
+    expect(secondClientsBody.data?.nextToken).toBeTruthy();
+    const thirdClientsPage = await fetch(`${baseUrl}/users?role=CLIENT&limit=1&nextToken=${encodeURIComponent(secondClientsBody.data!.nextToken!)}`, { headers: { authorization: `Bearer ${adminToken}` } });
+    const thirdClientsBody = await thirdClientsPage.json();
+    expect(thirdClientsPage.status).toBe(200);
+    expect(thirdClientsBody.data.users).toHaveLength(1);
+    expect(new Set([firstClientsBody.data!.users![0].userId, secondClientsBody.data!.users![0].userId, thirdClientsBody.data.users[0].userId]).size).toBe(3);
+    expect(thirdClientsBody.data.nextToken).toBeUndefined();
 
     const invalidUserRole = await fetch(`${baseUrl}/users?role=ADMIN`, {
       headers: { authorization: `Bearer ${adminToken}` }
@@ -261,9 +320,18 @@ describe("local server", () => {
     const portfolioTrip = await createTrip(sellerToken!, {
       clientId,
       sellerId,
-      title: "Viagem do cliente da carteira"
+      title: "Viagem do cliente da carteira",
+      origin: "Recife"
     });
     expect(portfolioTrip.response.status).toBe(201);
+    const storedTrips = await fetch(`${baseUrl}/trips`, {
+      headers: { authorization: `Bearer ${sellerToken}` }
+    }).then((response) => response.json());
+    const sellerTrip = storedTrips.data.trips.find((candidate: { tripId: string }) => candidate.tripId === portfolioTrip.tripId);
+    expect(sellerTrip.origin).toBe("Recife");
+    const updatedTrip = await post("/trips", sellerToken!, { ...sellerTrip, origin: undefined, title: "Viagem atualizada" });
+    expect(updatedTrip.status).toBe(200);
+    expect((await updatedTrip.json()).data.trip.origin).toBe("Recife");
 
     const unrelatedClientTrip = await createTrip(sellerToken!, {
       clientId: "cliente-fora-da-carteira",
@@ -361,6 +429,62 @@ describe("local server", () => {
     expect((await post("/users", "", { name: "Denied", email: "denied@example.test", role: "CLIENT" })).status).toBe(401);
     const seller = await login("seller.local@example.test", "SellerPassword#2026");
     expect((await post("/users", seller.accessToken!, { name: "Denied", email: "denied@example.test", role: "CLIENT" })).status).toBe(403);
+  });
+
+  it("accepts the mailed password only for the correct email and consumes the browser link too", async () => {
+    const { accessToken } = await login(adminEmail, adminPassword);
+    const email = "first.mobile@example.test";
+    const response = await post("/users", accessToken!, { name: "Primeiro Acesso", email, role: "CLIENT" });
+    expect(response.status).toBe(201);
+    const message = mailer.sendActivationEmail.mock.calls.find(([input]) => input.email === email)![0];
+    expect(message.temporaryPassword).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    expect(JSON.stringify(await response.json())).not.toContain(message.temporaryPassword);
+    const firstAccess = { email, temporaryPassword: message.temporaryPassword, password: "MobileChosen#2026" };
+    expect((await login(email, message.temporaryPassword)).response.status).toBe(401);
+    expect((await post("/auth/activate", "", { ...firstAccess, email: "other@example.test" })).status).toBe(400);
+    expect((await post("/auth/activate", "", firstAccess)).status).toBe(200);
+    expect((await post("/auth/activate", "", firstAccess)).status).toBe(400);
+    expect((await post("/auth/activate", "", { token: tokenFor(email), password: "ChangeAgain#2026" })).status).toBe(400);
+    expect((await login(email, firstAccess.password)).response.status).toBe(200);
+  });
+
+  it("keeps CRM data on the admin profile endpoint and prevents stale edits", async () => {
+    const { accessToken, userId: adminId } = await login(adminEmail, adminPassword);
+    const email = "crm.profile@example.test";
+    const invitation = { name: "Perfil CRM", email, role: "CLIENT" };
+    const invalid = await post("/users", accessToken!, { ...invitation, profile: { cpf: "111.111.111-11" } });
+    expect(invalid.status).toBe(400);
+    expect(mailer.sendActivationEmail.mock.calls.some(([input]) => input.email === email)).toBe(false);
+
+    const created = await post("/users", accessToken!, {
+      ...invitation,
+      profile: { cpf: "529.982.247-25", phone: " (81) 99999-0000 ", birthDate: "1994-08-12", address: { city: " Recife ", country: "Brasil" } }
+    });
+    expect(created.status).toBe(201);
+    const { user } = (await created.json()).data;
+    expect(user).not.toHaveProperty("clientProfile");
+    const path = `/users/${user.userId}/profile`;
+    const headers = { authorization: `Bearer ${accessToken}`, "content-type": "application/json" };
+    const detail = await fetch(`${baseUrl}${path}`, { headers });
+    expect(detail.headers.get("cache-control")).toBe("no-store");
+    expect((await detail.json()).data).toEqual({
+      version: 1,
+      profile: { cpf: "52998224725", phone: "(81) 99999-0000", birthDate: "1994-08-12", address: { city: "Recife", country: "Brasil" } }
+    });
+    const save = (value: string) => fetch(`${baseUrl}${path}`, {
+      method: "PUT", headers, body: JSON.stringify({ version: 1, profile: { travelPreferences: value } })
+    });
+    const responses = await Promise.all([save("Praia"), save("Montanha")]);
+    expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
+    const successful = responses.find(({ ok }) => ok)!;
+    expect((await fetch(`${baseUrl}${path}`, { headers }).then((response) => response.json())).data)
+      .toEqual((await successful.json()).data);
+
+    const seller = await login("seller.local@example.test", "SellerPassword#2026");
+    expect((await fetch(`${baseUrl}${path}`, { headers: { authorization: `Bearer ${seller.accessToken}` } })).status).toBe(403);
+    expect((await fetch(`${baseUrl}/users/${adminId}/profile`, { headers })).status).toBe(404);
+    expect((await fetch(`${baseUrl}/users?role=CLIENT`, { headers }).then((response) => response.json())).data.users)
+      .not.toContainEqual(expect.objectContaining({ clientProfile: expect.anything() }));
   });
 
   it("does not create a client when email configuration or delivery fails", async () => {

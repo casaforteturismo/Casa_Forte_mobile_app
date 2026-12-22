@@ -19,11 +19,98 @@ export const clientActivationContract = {
         "format": "email",
         "maxLength": 180
       },
+      "profile": {
+        "$ref": "#/$defs/ClientProfile"
+      },
       "role": {
         "type": "string",
         "enum": [
           "CLIENT"
         ]
+      }
+    }
+  },
+  "ClientProfile": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "phone": {
+        "type": "string",
+        "maxLength": 30
+      },
+      "cpf": {
+        "type": "string",
+        "maxLength": 14
+      },
+      "birthDate": {
+        "type": "string",
+        "maxLength": 10
+      },
+      "address": {
+        "$ref": "#/$defs/ClientAddress"
+      },
+      "travelPreferences": {
+        "type": "string",
+        "maxLength": 400
+      },
+      "notes": {
+        "type": "string",
+        "maxLength": 1200
+      }
+    }
+  },
+  "ClientAddress": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "postalCode": {
+        "type": "string",
+        "maxLength": 16
+      },
+      "street": {
+        "type": "string",
+        "maxLength": 120
+      },
+      "number": {
+        "type": "string",
+        "maxLength": 20
+      },
+      "complement": {
+        "type": "string",
+        "maxLength": 80
+      },
+      "district": {
+        "type": "string",
+        "maxLength": 80
+      },
+      "city": {
+        "type": "string",
+        "maxLength": 80
+      },
+      "region": {
+        "type": "string",
+        "maxLength": 80
+      },
+      "country": {
+        "type": "string",
+        "maxLength": 80
+      }
+    }
+  },
+  "ClientProfileState": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "profile",
+      "version"
+    ],
+    "properties": {
+      "profile": {
+        "$ref": "#/$defs/ClientProfile"
+      },
+      "version": {
+        "type": "integer",
+        "minimum": 0
       }
     }
   },
@@ -64,6 +151,34 @@ export const clientActivationContract = {
       }
     }
   },
+  "FirstAccessInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "email",
+      "temporaryPassword",
+      "password"
+    ],
+    "properties": {
+      "email": {
+        "type": "string",
+        "format": "email",
+        "maxLength": 180
+      },
+      "temporaryPassword": {
+        "type": "string",
+        "minLength": 32,
+        "maxLength": 43,
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "password": {
+        "type": "string",
+        "minLength": 12,
+        "maxLength": 128,
+        "pattern": "^(?=\\S+$)(?=.*[a-z])(?=.*[A-Z])(?=.*\\d)(?=.*[^A-Za-z0-9]).{12,}$"
+      }
+    }
+  },
   "ResendActivationResult": {
     "type": "object",
     "additionalProperties": false,
@@ -84,7 +199,33 @@ export const clientActivationContract = {
 export type InviteClientInput = {
   name: string;
   email: string;
+  profile?: ClientProfile;
   role: "CLIENT";
+};
+
+export type ClientProfile = {
+  phone?: string;
+  cpf?: string;
+  birthDate?: string;
+  address?: ClientAddress;
+  travelPreferences?: string;
+  notes?: string;
+};
+
+export type ClientAddress = {
+  postalCode?: string;
+  street?: string;
+  number?: string;
+  complement?: string;
+  district?: string;
+  city?: string;
+  region?: string;
+  country?: string;
+};
+
+export type ClientProfileState = {
+  profile: ClientProfile;
+  version: number;
 };
 
 export type ActivateClientInput = {
@@ -94,6 +235,12 @@ export type ActivateClientInput = {
 
 export type ActivateClientResult = {
   activated: true;
+};
+
+export type FirstAccessInput = {
+  email: string;
+  temporaryPassword: string;
+  password: string;
 };
 
 export type ResendActivationResult = {

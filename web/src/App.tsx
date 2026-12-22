@@ -1,5 +1,5 @@
-import { Routes, Route, Navigate } from "react-router-dom";
-import { useCallback, useState, createContext, useContext } from "react";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { useCallback, useState, createContext, useContext, lazy, Suspense } from "react";
 import type { AuthState, Client, PortalUser } from "./types";
 import LoginPage from "./pages/LoginPage";
 import ActivateAccountPage from "./pages/ActivateAccountPage";
@@ -16,6 +16,8 @@ import AdminTrips from "./pages/admin/TripsPage";
 import AdminClients from "./pages/admin/ClientsPage";
 import AdminSettings from "./pages/admin/SettingsPage";
 import AdminSellers from "./pages/admin/SellersPage";
+import CommercialPage from "./pages/admin/CommercialPage";
+import { env } from "./config/env";
 import { PortalDataProvider } from "./data/PortalDataContext";
 import {
   cancelMfaChallenge,
@@ -28,6 +30,20 @@ import {
   signInWithCognito,
 } from "./services/authSession";
 import { portalApi, type ManagedPortalUserRole } from "./services/portalApi";
+import type { InviteClientInput } from "./services/generated/clientActivation";
+import type { OfficeMode } from "./features/office/OfficePage";
+import { offlineTrips } from "./services/offlineTrips";
+
+const OfficePage = lazy(() => import("./features/office/OfficePage"));
+const OperationsPage = lazy(() => import("./features/office/OperationsPage"));
+const PublicPage = lazy(() => import("./features/office/PublicPage"));
+const officeModes: Array<{ path: string; mode: OfficeMode }> = [
+  { path: "contacts", mode: "contacts" }, { path: "proposals", mode: "proposals" }, { path: "sales", mode: "sales" },
+  { path: "finance", mode: "finance" }, { path: "suppliers", mode: "suppliers" }, { path: "library", mode: "library" },
+  { path: "contracts", mode: "contracts" }, { path: "postsale", mode: "postsale" }, { path: "reports", mode: "reports" },
+  { path: "notifications", mode: "notifications" }, { path: "integrations", mode: "integrations" },
+];
+const pendingPage = <p className="p-8 text-center text-sm text-muted" role="status">Carregando…</p>;
 
 type AuthContextType = {
   auth: AuthState | null;
@@ -36,7 +52,7 @@ type AuthContextType = {
     message: string;
     success: boolean;
   }>;
-  createClient: (client: { name: string; email: string }) => Promise<{
+  createClient: (client: Omit<InviteClientInput, "role">) => Promise<{
     message: string;
     success: boolean;
     client?: Client;
@@ -69,6 +85,7 @@ export const useAuth = () => useContext(AuthContext);
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
 
 export default function App() {
+  const location = useLocation();
   const [auth, setAuth] = useState<AuthState | null>(loadStoredAuthSession);
 
   const listUsers: AuthContextType["listUsers"] = useCallback(async (role) => {
@@ -123,7 +140,7 @@ export default function App() {
     }
   };
 
-  const createClient: AuthContextType["createClient"] = async ({ name, email }) => {
+  const createClient: AuthContextType["createClient"] = async ({ name, email, profile }) => {
     if (!auth?.accessToken || auth.mode !== "admin") {
       return { message: "Apenas administradores podem cadastrar clientes.", success: false };
     }
@@ -139,11 +156,12 @@ export default function App() {
       const remoteUser = await portalApi.createUser(auth.accessToken, {
         name: cleanName,
         email: cleanEmail,
+        profile,
         role: "CLIENT",
       });
 
       return {
-        message: "Cliente cadastrado. Enviamos um e-mail para ele definir a própria senha.",
+        message: "Cliente cadastrado. Enviamos a senha temporária por e-mail.",
         success: true,
         client: {
           clientId: remoteUser.clientId,
@@ -199,18 +217,23 @@ export default function App() {
 
   const logout = async () => {
     const accessToken = auth?.accessToken;
+    const userId = auth?.clientId;
     clearAuthSession();
     cancelMfaChallenge();
     setAuth(null);
+    if (userId) await offlineTrips.clear(userId).catch(() => {});
     await revokeLocalSession(accessToken);
   };
 
   return (
     <AuthContext.Provider value={{ auth, listUsers, createSeller, createClient, resendClientActivation, login, completeMfa, cancelMfa, logout }}>
-      <PortalDataProvider auth={auth}>
+      <PortalDataProvider auth={auth} key={`${auth?.mode}:${auth?.clientId}:${auth?.accessToken ?? "anonymous"}`}>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
           <Route path="/activate-account" element={<ActivateAccountPage />} />
+          <Route path="/proposal" element={<Suspense fallback={pendingPage}><PublicPage key={`proposal:${location.hash}`} kind="PROPOSAL" /></Suspense>} />
+          <Route path="/contract" element={<Suspense fallback={pendingPage}><PublicPage key={`contract:${location.hash}`} kind="CONTRACT" /></Suspense>} />
+          <Route path="/survey" element={<Suspense fallback={pendingPage}><PublicPage key={`survey:${location.hash}`} kind="SURVEY" /></Suspense>} />
 
           {/* Client portal */}
           <Route
@@ -244,10 +267,14 @@ export default function App() {
               )
             }
           >
-            <Route index element={<AdminDashboard />} />
+            <Route index element={env.authProvider === "local" ? <Suspense fallback={pendingPage}><OfficePage mode="overview" /></Suspense> : <AdminDashboard />} />
+            {officeModes.map(({ path, mode }) => <Route key={path} path={path} element={env.authProvider === "local" ? <Suspense fallback={pendingPage}><OfficePage key={`${mode}:${location.search}`} mode={mode} /></Suspense> : <Navigate to="/admin" replace />} />)}
+            <Route path="operations" element={env.authProvider === "local" ? <Suspense fallback={pendingPage}><OperationsPage key={location.search} /></Suspense> : <Navigate to="/admin" replace />} />
+            <Route path="opportunities" element={env.authProvider === "local" ? <CommercialPage key={`opportunities:${location.search}`} /> : <Navigate to="/admin" replace />} />
+            <Route path="tasks" element={env.authProvider === "local" ? <CommercialPage key={`tasks:${location.search}`} mode="tasks" /> : <Navigate to="/admin" replace />} />
             <Route path="trips" element={<AdminTrips />} />
             <Route
-              path="clients"
+              path="clients/:clientId?"
               element={
                 auth?.mode === "admin" ? <AdminClients /> : <Navigate to="/admin" replace />
               }
@@ -265,7 +292,7 @@ export default function App() {
             <Route
               path="settings"
               element={
-                auth?.mode === "admin" ? <AdminSettings /> : <Navigate to="/admin" replace />
+                auth?.mode === "admin" ? env.authProvider === "local" ? <Suspense fallback={pendingPage}><OfficePage mode="settings" /></Suspense> : <AdminSettings /> : <Navigate to="/admin" replace />
               }
             />
           </Route>

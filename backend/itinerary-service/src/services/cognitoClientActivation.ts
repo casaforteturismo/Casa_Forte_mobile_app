@@ -6,20 +6,26 @@ import {
   AdminGetUserCommand,
   AdminListGroupsForUserCommand,
   AdminSetUserPasswordCommand,
-  AdminUpdateUserAttributesCommand
+  AdminUpdateUserAttributesCommand,
+  paginateListUsers
 } from "@aws-sdk/client-cognito-identity-provider";
-import { DeleteCommand, GetCommand, PutCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { DeleteCommand, GetCommand, PutCommand, TransactWriteCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
+import { clientProfileItem } from "../data/clientProfiles.js";
+import type { FirstAccessInput } from "../contracts/clientActivation.js";
 import { cognito } from "../data/cognito.js";
 import { dynamo } from "../data/dynamo.js";
 import { config } from "../shared/config.js";
 import { HttpError } from "../shared/http.js";
 import {
   activationUrl,
+  clientActivationKey as key,
   createActivationToken,
   hashActivationToken,
+  invalidFirstAccess,
   parseClientActivation,
   parseClientInvitation
 } from "../domain/clientActivation.js";
+import { hasClientProfile } from "../domain/clientProfile.js";
 import { assertActivationEmailConfigured, sendActivationEmail } from "./activationEmail.js";
 
 type ActivationRecord = {
@@ -35,7 +41,6 @@ type ActivationRecord = {
   processingExpiresAt?: number;
 };
 
-const key = (userId: string) => ({ PK: `USER#${userId}`, SK: "CLIENT_ACTIVATION" });
 const invalidActivation = () => new HttpError(400, "Este link de ativação é inválido, expirou ou já foi utilizado. Solicite um novo convite à Casa Forte.");
 const isConditionalFailure = (error: unknown) =>
   error instanceof Error && error.name === "ConditionalCheckFailedException";
@@ -45,12 +50,29 @@ const attribute = (attributes: Array<{ Name?: string; Value?: string }> | undefi
 const createToken = (userId: string) => {
   const generated = createActivationToken();
   const token = `${userId}.${generated.token}`;
-  return { ...generated, token, tokenHash: hashActivationToken(token) };
+  return { ...generated, token, temporaryPassword: generated.token, tokenHash: hashActivationToken(token) };
 };
 
 const readRecord = async (userId: string) => {
   const result = await dynamo.send(new GetCommand({ TableName: config.tableName, Key: key(userId), ConsistentRead: true }));
   return result.Item as ActivationRecord | undefined;
+};
+
+const readFirstAccessRecord = async ({ email, temporaryPassword }: FirstAccessInput) => {
+  for await (const page of paginateListUsers({ client: cognito, stopOnSameToken: true }, {
+    UserPoolId: config.userPoolId,
+    Filter: `email = ${JSON.stringify(email)}`
+  })) {
+    for (const user of page.Users ?? []) {
+      if (attribute(user.Attributes, "email")?.toLowerCase() !== email) continue;
+      const userId = attribute(user.Attributes, "sub");
+      if (!userId) continue;
+      const record = await readRecord(userId);
+      const tokenHash = hashActivationToken(`${userId}.${temporaryPassword}`);
+      if (record?.email === email && record.tokenHash === tokenHash) return { record, tokenHash };
+    }
+  }
+  return undefined;
 };
 
 const getPendingUser = async (record: ActivationRecord) => {
@@ -85,7 +107,6 @@ export const inviteCognitoClient = async (input: unknown) => {
   let provisionTokenHash = "";
   try {
     if (!userId) throw new HttpError(500, "Não foi possível preparar o convite do cliente.");
-    await cognito.send(new AdminAddUserToGroupCommand({ UserPoolId: config.userPoolId, Username: username, GroupName: "CLIENT" }));
     const generated = createToken(userId);
     provisionTokenHash = generated.tokenHash;
     const record: ActivationRecord = {
@@ -94,14 +115,32 @@ export const inviteCognitoClient = async (input: unknown) => {
       expiresAt: generated.expiresAt, state: "SENDING", processingExpiresAt: Date.now() + 120000
     };
     await dynamo.send(new PutCommand({ TableName: config.tableName, Item: record, ConditionExpression: "attribute_not_exists(PK)" }));
-    await sendActivationEmail({ email: record.email, name: record.name, activationUrl: activationUrl(generated.token), expiresAt: generated.expiresAt });
-    await dynamo.send(new UpdateCommand({
+    await cognito.send(new AdminAddUserToGroupCommand({ UserPoolId: config.userPoolId, Username: username, GroupName: "CLIENT" }));
+    await sendActivationEmail({
+      email: record.email, name: record.name, activationUrl: activationUrl(generated.token),
+      temporaryPassword: generated.temporaryPassword
+    });
+    const publishInvitation = {
       TableName: config.tableName, Key: key(userId),
       UpdateExpression: "SET #state = :pending REMOVE processingExpiresAt",
       ConditionExpression: "#state = :sending AND tokenHash = :hash",
       ExpressionAttributeNames: { "#state": "state" },
       ExpressionAttributeValues: { ":pending": "PENDING", ":sending": "SENDING", ":hash": generated.tokenHash }
-    }));
+    };
+    if (hasClientProfile(payload.profile)) {
+      await dynamo.send(new TransactWriteCommand({
+        TransactItems: [
+          { Update: publishInvitation },
+          { Put: {
+            TableName: config.tableName,
+            Item: clientProfileItem(userId, { profile: payload.profile, version: 1 }),
+            ConditionExpression: "attribute_not_exists(PK)"
+          } }
+        ]
+      }));
+    } else {
+      await dynamo.send(new UpdateCommand(publishInvitation));
+    }
     return {
       user: {
         userId, clientId: userId, username: payload.name, email: record.email,
@@ -169,7 +208,10 @@ export const resendCognitoClientActivation = async (userId: string) => {
     throw error;
   }
   try {
-    await sendActivationEmail({ email: record.email, name: record.name, activationUrl: url, expiresAt: generated.expiresAt });
+    await sendActivationEmail({
+      email: record.email, name: record.name, activationUrl: url,
+      temporaryPassword: generated.temporaryPassword
+    });
   } catch (error) {
     try {
       // Preserve the previous invitation only if nobody claimed or replaced the new one.
@@ -207,24 +249,35 @@ export const enforceActivationRateLimit = async (sourceIp: string) => {
 
 export const activateCognitoClient = async (input: unknown) => {
   const payload = parseClientActivation(input);
-  const separator = payload.token.indexOf(".");
-  const userId = payload.token.slice(0, separator);
-  if (separator < 1 || !/^[a-zA-Z0-9-]{1,128}$/.test(userId)) throw invalidActivation();
-  const record = await readRecord(userId);
-  if (!record || record.state !== "PENDING" || record.tokenHash !== hashActivationToken(payload.token) || record.expiresAt <= Date.now()) {
-    throw invalidActivation();
+  let record: ActivationRecord | undefined;
+  let tokenHash: string | undefined;
+  const invalid = "temporaryPassword" in payload ? () => new HttpError(400, invalidFirstAccess) : invalidActivation;
+  if ("temporaryPassword" in payload) {
+    const match = await readFirstAccessRecord(payload);
+    record = match?.record;
+    tokenHash = match?.tokenHash;
+  } else {
+    const separator = payload.token.indexOf(".");
+    const userId = payload.token.slice(0, separator);
+    if (separator < 1 || !/^[a-zA-Z0-9-]{1,128}$/.test(userId)) throw invalid();
+    record = await readRecord(userId);
+    tokenHash = hashActivationToken(payload.token);
   }
-  try { await getPendingUser(record); } catch { throw invalidActivation(); }
+  if (!record || !tokenHash || record.state !== "PENDING" || record.tokenHash !== tokenHash || record.expiresAt <= Date.now()) {
+    throw invalid();
+  }
+  const { userId } = record;
+  try { await getPendingUser(record); } catch { throw invalid(); }
   try {
     await dynamo.send(new UpdateCommand({
       TableName: config.tableName, Key: key(userId),
       UpdateExpression: "SET #state = :processing, processingExpiresAt = :lease",
       ConditionExpression: "tokenHash = :hash AND expiresAt > :now AND #state = :pending",
       ExpressionAttributeNames: { "#state": "state" },
-      ExpressionAttributeValues: { ":hash": record.tokenHash, ":now": Date.now(), ":pending": "PENDING", ":processing": "PROCESSING", ":lease": Date.now() + 120000 }
+      ExpressionAttributeValues: { ":hash": tokenHash, ":now": Date.now(), ":pending": "PENDING", ":processing": "PROCESSING", ":lease": Date.now() + 120000 }
     }));
   } catch (error) {
-    if (isConditionalFailure(error)) throw invalidActivation();
+    if (isConditionalFailure(error)) throw invalid();
     throw error;
   }
   try {

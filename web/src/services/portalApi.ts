@@ -2,6 +2,7 @@ import { env } from "../config/env";
 import type {
   ActivateClientInput,
   ActivateClientResult,
+  ClientProfileState,
   InviteClientInput,
   ResendActivationResult,
 } from "./generated/clientActivation";
@@ -12,6 +13,7 @@ import type {
   Trip,
   TripStatus,
   TripTravelDetails,
+  UpsertTripInput,
 } from "../types";
 
 type ApiResponse<T> = {
@@ -47,8 +49,6 @@ type SignedUrl = {
   fields?: Record<string, string>;
 };
 
-type UpsertTripInput = Omit<Trip, "tripId"> & { tripId?: string };
-
 export type PortalUserRole = "CLIENT" | "SELLER" | "ADMIN";
 export type ManagedPortalUserRole = Extract<PortalUserRole, "CLIENT" | "SELLER">;
 
@@ -69,12 +69,19 @@ const apiBaseUrl = env.apiBaseUrl.replace(/\/+$/, "");
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
-const apiRequest = async <T>(
+export class PortalApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+export const apiRequest = async <T>(
   accessToken: string | undefined,
   path: string,
   options: RequestInit = {}
 ): Promise<T> => {
   const response = await fetch(`${apiBaseUrl}${path}`, {
+    signal: AbortSignal.timeout(15000),
     ...options,
     headers: {
       "content-type": "application/json",
@@ -84,9 +91,11 @@ const apiRequest = async <T>(
   });
   const body = (await response.json().catch(() => ({}))) as ApiResponse<T>;
 
+  if (!body || typeof body !== "object") throw new PortalApiError("O servidor retornou uma resposta inválida. Confira a conexão e tente novamente.", 502);
   if (!response.ok || body.success === false) {
-    throw new Error(body.error?.message ?? "Nao foi possivel acessar a API Casa Forte.");
+    throw new PortalApiError(body.error?.message ?? "Nao foi possivel acessar a API Casa Forte.", response.status);
   }
+  if (!("data" in body)) throw new PortalApiError("O servidor retornou uma resposta inválida. Confira a conexão e tente novamente.", 502);
 
   return body.data;
 };
@@ -122,11 +131,13 @@ const mapTrip = (trip: RemoteTrip): Trip => {
     tripId: asText(trip.tripId, `remote-${crypto.randomUUID()}`),
     title: asText(trip.title, `Viagem para ${destination}`),
     destination,
+    origin: trip.origin,
     imageKey,
     destinationImageKey: trip.destinationImageKey,
     touristDestinations: Array.isArray(trip.touristDestinations)
       ? trip.touristDestinations
       : [],
+    routeLegs: Array.isArray(trip.routeLegs) ? trip.routeLegs : [],
     imageUrl: trip.imageUrl,
     airportName: trip.airportName,
     airline: trip.airline,
@@ -169,6 +180,7 @@ const mapTrip = (trip: RemoteTrip): Trip => {
     endDate: asText(trip.endDate, new Date().toISOString().slice(0, 10)),
     status: asTripStatus(trip.status),
     clientId: asText(trip.clientId),
+    buyerContactId: trip.buyerContactId,
     clientName: trip.clientName,
     sellerId: trip.sellerId,
     createdAt: trip.createdAt,
@@ -307,6 +319,8 @@ export const portalApi = {
       documentType: string;
       contentType: "application/pdf";
       sizeBytes: number;
+      audience?: "TRIP" | "PARTICIPANTS";
+      participantIds?: string[];
     }
   ) {
     const { tripId, ...payload } = input;
@@ -433,6 +447,17 @@ export const portalApi = {
       { method: "POST", body: "{}" }
     );
     if (data.sent !== true) throw new Error("Não foi possível confirmar o envio do convite.");
+  },
+
+  getClientProfile(accessToken: string, userId: string): Promise<ClientProfileState> {
+    return apiRequest(accessToken, `/users/${encodeURIComponent(userId)}/profile`, { cache: "no-store" });
+  },
+
+  updateClientProfile(accessToken: string, userId: string, input: ClientProfileState): Promise<ClientProfileState> {
+    return apiRequest(accessToken, `/users/${encodeURIComponent(userId)}/profile`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
   },
 
   async activateClient(input: ActivateClientInput): Promise<void> {

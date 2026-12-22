@@ -20,12 +20,14 @@ export type AdminTripInput = {
   title: string;
   destination: string;
   clientId: string;
-  clientName: string;
+  clientName?: string;
   sellerId?: string;
   startDate: string;
   endDate: string;
   status: TripStatus;
   touristDestinations?: TouristDestination[];
+  destinationImageKey?: string;
+  imageUrl?: string;
 };
 
 type ApiResponse<T> = {

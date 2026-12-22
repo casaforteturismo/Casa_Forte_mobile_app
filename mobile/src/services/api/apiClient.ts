@@ -1,16 +1,19 @@
 import axios from "axios";
 import { env } from "@config/env";
 import { authService } from "@services/auth/authService";
+import { demoApiAdapter } from "@features/demo/demoApi";
 
 export const apiClient = axios.create({
   baseURL: env.apiBaseUrl,
   timeout: 15000,
+  ...(env.demoMode ? { adapter: demoApiAdapter } : {}),
   headers: {
     "content-type": "application/json"
   }
 });
 
 apiClient.interceptors.request.use(async (config) => {
+  if (env.demoMode) return config;
   const token = await authService.getAccessToken();
 
   if (token) {

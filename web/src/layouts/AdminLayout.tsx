@@ -9,12 +9,43 @@ import {
   X,
   Settings,
   UserRound,
+  Columns3,
+  CalendarClock,
+  FileText,
+  Wallet,
+  BookOpen,
+  Building2,
+  Receipt,
+  ClipboardList,
+  BarChart3,
+  Bell,
+  Plug,
+  MessageCircle,
 } from "lucide-react";
 import { useState } from "react";
 import { useAuth } from "../App";
+import { env } from "../config/env";
+import { OfficeProvider } from "../features/office/OfficeProvider";
+import { useAgency } from "../data/AgencyContext";
 
 const NAV_ITEMS = [
   { to: "/admin", label: "Dashboard", icon: LayoutDashboard, end: true },
+  ...(env.authProvider === "local" ? [
+    { to: "/admin/opportunities", label: "Relacionamento", icon: Columns3, end: false },
+    { to: "/admin/tasks", label: "Tarefas", icon: CalendarClock, end: false },
+    { to: "/admin/contacts", label: "Contatos", icon: Users, end: false },
+    { to: "/admin/proposals", label: "Propostas", icon: FileText, end: false },
+    { to: "/admin/operations", label: "Operação e grupos", icon: ClipboardList, end: false },
+    { to: "/admin/sales", label: "Vendas", icon: Receipt, end: false },
+    { to: "/admin/finance", label: "Financeiro", icon: Wallet, end: false },
+    { to: "/admin/contracts", label: "Contratos", icon: FileText, end: false },
+    { to: "/admin/suppliers", label: "Fornecedores", icon: Building2, end: false },
+    { to: "/admin/library", label: "Biblioteca", icon: BookOpen, end: false },
+    { to: "/admin/postsale", label: "Pós-venda", icon: MessageCircle, end: false },
+    { to: "/admin/reports", label: "Relatórios", icon: BarChart3, end: false },
+    { to: "/admin/notifications", label: "Notificações", icon: Bell, end: false },
+    { to: "/admin/integrations", label: "Integrações", icon: Plug, end: false },
+  ] : []),
   { to: "/admin/trips", label: "Viagens", icon: MapPin, end: false },
   { to: "/admin/clients", label: "Clientes", icon: Users, end: false, adminOnly: true },
   { to: "/admin/sellers", label: "Vendedores", icon: UserRound, end: false, adminOnly: true },
@@ -23,6 +54,7 @@ const NAV_ITEMS = [
 export default function AdminLayout() {
   const { auth, logout } = useAuth();
   const navigate = useNavigate();
+  const { agency } = useAgency();
   const [mobileOpen, setMobileOpen] = useState(false);
   const roleLabel = auth?.mode === "admin" ? "Administrador" : "Vendedor";
 
@@ -37,15 +69,15 @@ export default function AdminLayout() {
       <div className="px-6 py-5 border-b border-line flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg bg-burgundy flex items-center justify-center">
-            <Plane className="w-4 h-4 text-gold" />
+            {agency.logoUrl ? <img alt={agency.companyName} className="h-7 w-7 object-contain" src={agency.logoUrl} /> : <Plane className="w-4 h-4 text-gold" />}
           </div>
           <div>
-            <p className="text-xs font-extrabold text-ink leading-none">Casa Forte</p>
+            <p className="max-w-[155px] truncate text-xs font-extrabold text-ink leading-none" title={agency.companyName}>{agency.companyName}</p>
             <p className="text-[10px] font-bold text-muted leading-none mt-0.5">Painel</p>
           </div>
         </div>
         {onClose && (
-          <button onClick={onClose}>
+          <button aria-label="Fechar menu" onClick={onClose}>
             <X className="w-5 h-5 text-muted" />
           </button>
         )}
@@ -126,7 +158,7 @@ export default function AdminLayout() {
   );
 
   return (
-    <div className="flex h-screen supports-[height:100dvh]:h-dvh min-h-0 overflow-hidden bg-beige pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+    <OfficeProvider><div className="flex h-screen supports-[height:100dvh]:h-dvh min-h-0 overflow-hidden bg-beige pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       {/* Sidebar — desktop */}
       <aside className="hidden lg:flex w-60 flex-col bg-cream border-r border-line shadow-card flex-shrink-0">
         <SidebarContent />
@@ -150,11 +182,11 @@ export default function AdminLayout() {
         {/* Top bar */}
         <header className="flex items-center justify-between px-6 py-3.5 bg-cream border-b border-line flex-shrink-0">
           <div className="flex items-center gap-3">
-            <button className="lg:hidden" onClick={() => setMobileOpen(true)}>
+            <button aria-label="Abrir menu" className="lg:hidden" onClick={() => setMobileOpen(true)}>
               <Menu className="w-5 h-5 text-ink" />
             </button>
             <p className="text-sm font-extrabold text-ink hidden lg:block">
-              Painel Operacional
+              {auth?.mode === "admin" ? "CRM de viagens" : "Painel Operacional"}
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -169,6 +201,6 @@ export default function AdminLayout() {
           <Outlet />
         </main>
       </div>
-    </div>
+    </div></OfficeProvider>
   );
 }

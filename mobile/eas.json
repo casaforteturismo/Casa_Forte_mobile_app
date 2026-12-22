@@ -4,6 +4,23 @@
     "appVersionSource": "local"
   },
   "build": {
+    "client-tests": {
+      "distribution": "internal",
+      "developmentClient": false,
+      "environment": "preview",
+      "channel": "client-tests",
+      "env": {
+        "EXPO_PUBLIC_DEMO_MODE": "true",
+        "EXPO_PUBLIC_AUTH_PROVIDER": "local"
+      },
+      "android": {
+        "buildType": "apk"
+      },
+      "ios": {
+        "simulator": true,
+        "buildConfiguration": "Release"
+      }
+    },
     "development": {
       "developmentClient": true,
       "distribution": "internal",
@@ -29,8 +46,31 @@
     "production-ios": {
       "distribution": "store",
       "environment": "production",
-      "channel": "production",
-      "autoIncrement": true
+      "channel": "production-ios",
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_APP_ENV": "production-ios",
+        "EXPO_PUBLIC_DEMO_MODE": "false",
+        "EXPO_PUBLIC_AUTH_PROVIDER": "local"
+      },
+      "ios": {
+        "simulator": false,
+        "buildConfiguration": "Release",
+        "image": "macos-sequoia-15.6-xcode-26.0"
+      }
+    },
+    "render-staging": {
+      "distribution": "internal",
+      "developmentClient": false,
+      "channel": "client-tests",
+      "env": {
+        "EXPO_PUBLIC_APP_ENV": "render-staging",
+        "EXPO_PUBLIC_DEMO_MODE": "false",
+        "EXPO_PUBLIC_AUTH_PROVIDER": "local"
+      },
+      "android": {
+        "buildType": "apk"
+      }
     },
     "production-apk": {
       "distribution": "internal",
@@ -39,6 +79,11 @@
       "android": {
         "buildType": "apk"
       }
+    }
+  },
+  "submit": {
+    "production-ios": {
+      "ios": {}
     }
   }
 }

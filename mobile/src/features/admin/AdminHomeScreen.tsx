@@ -1,564 +1,414 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
+  BackHandler,
+  FlatList,
+  Image,
+  ImageBackground,
   Pressable,
+  RefreshControl,
+  ScrollView,
+  Text,
   View
 } from "react-native";
-import { adminApi, tripStatusOptions, type AdminClient, type AdminSeller } from "./adminApi";
 import type { Trip, TripStatus } from "@features/trips/types";
+import { getDisplayErrorMessage } from "@shared/errors";
+import { adminApi, tripStatusOptions, type AdminClient, type AdminTripInput } from "./adminApi";
+import { getUpcomingTrips, matchesSearch } from "./adminCrm";
+import { ClientForm, TripForm } from "./AdminCrmForms";
+import { Avatar, BackButton, Button, Chip, ClientBadge, ClientCard, EmptyState, Feedback, icons, SearchInput, TripCard } from "./AdminCrmUi";
+import { colors, styles } from "./adminCrmStyles";
 
-type AdminTab = "home" | "clients" | "trips";
-type TripForm = {
-  tripId?: string;
-  title: string;
-  destination: string;
-  clientId: string;
-  sellerId: string;
-  startDate: string;
-  endDate: string;
-  status: TripStatus;
-};
+const tabs = [
+  { id: "home", label: "Visão geral" },
+  { id: "clients", label: "Clientes" },
+  { id: "trips", label: "Viagens" }
+] as const;
+const symbol = require("../../../assets/casa-forte-symbol.png");
+const cover = require("../../../assets/destinations/lisbon.jpg");
 
-const emptyTripForm = (): TripForm => ({
-  title: "",
-  destination: "",
-  clientId: "",
-  sellerId: "",
-  startDate: "",
-  endDate: "",
-  status: "DRAFT"
-});
+type Tab = typeof tabs[number]["id"];
+type Editor = { type: "client" } | { type: "trip"; trip?: Trip; presetClient?: AdminClient };
+type Operation = "refresh" | "save" | "invite";
+type CrmData = { clients: AdminClient[]; trips: Trip[] };
+type AccountScreenProps = { username?: string; onSignOut: () => void };
+const emptyData: CrmData = { clients: [], trips: [] };
 
-const formatTripDate = (value?: string) => {
-  if (!value) return "Data a confirmar";
-  const parts = value.split("-");
-  return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : value;
-};
+export const AdminHomeScreen = ({ username, onSignOut }: AccountScreenProps) => {
+  const [tab, setTab] = useState<Tab>("home");
+  const [selectedClientId, setSelectedClientId] = useState<string>();
+  const [editor, setEditor] = useState<Editor>();
+  const [data, setData] = useState<CrmData>();
+  const [operation, setOperation] = useState<Operation>();
+  const operationRef = useRef<Operation | undefined>(undefined);
+  const [loadError, setLoadError] = useState("");
+  const [feedback, setFeedback] = useState<{ message: string; success: boolean }>();
+  const [clientQuery, setClientQuery] = useState("");
+  const [tripQuery, setTripQuery] = useState("");
+  const [status, setStatus] = useState<TripStatus>();
+  const { clients, trips } = data ?? emptyData;
 
-const getApiError = (error: unknown, fallback: string) =>
-  typeof error === "object" && error !== null && "response" in error
-    ? String((error as { response?: { data?: { error?: { message?: string } } } }).response?.data?.error?.message ?? fallback)
-    : error instanceof Error ? error.message : fallback;
-
-export const AdminHomeScreen = ({ username, onSignOut }: { username?: string; onSignOut: () => void }) => {
-  const [activeTab, setActiveTab] = useState<AdminTab>("home");
-  const [clients, setClients] = useState<AdminClient[]>([]);
-  const [sellers, setSellers] = useState<AdminSeller[]>([]);
-  const [trips, setTrips] = useState<Trip[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isSaving, setIsSaving] = useState(false);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [clientFormOpen, setClientFormOpen] = useState(false);
-  const [clientForm, setClientForm] = useState({ name: "", email: "" });
-  const [sendingClientId, setSendingClientId] = useState<string | null>(null);
-  const [tripFormOpen, setTripFormOpen] = useState(false);
-  const [tripForm, setTripForm] = useState<TripForm>(emptyTripForm);
-
-  const refresh = useCallback(async () => {
-    setIsLoading(true);
-    setError("");
+  const run = useCallback(async (next: Operation, action: () => Promise<void>) => {
+    if (operationRef.current) return;
+    operationRef.current = next;
+    setOperation(next);
     try {
-      const [nextClients, nextSellers, nextTrips] = await Promise.all([
-        adminApi.listClients(),
-        adminApi.listSellers(),
-        adminApi.listTrips()
-      ]);
-      setClients(nextClients);
-      setSellers(nextSellers);
-      setTrips(nextTrips);
-    } catch (caughtError) {
-      setError(getApiError(caughtError, "Não foi possível carregar os dados administrativos."));
+      await action();
     } finally {
-      setIsLoading(false);
+      operationRef.current = undefined;
+      setOperation(undefined);
     }
   }, []);
 
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const clientsWithTripCount = useMemo(() => {
-    const tripCountByClient = new Map<string, number>();
-    trips.forEach((trip) => {
-      tripCountByClient.set(trip.clientId, (tripCountByClient.get(trip.clientId) ?? 0) + 1);
-    });
-    return clients.map((client) => ({
-      ...client,
-      tripCount: tripCountByClient.get(client.clientId) ?? 0
-    }));
-  }, [clients, trips]);
-  const assignableClients = useMemo(() => clients.filter((client) => client.active), [clients]);
-
-  const openNewTrip = () => {
-    setTripForm(emptyTripForm());
-    setTripFormOpen(true);
-    setError("");
-  };
-
-  const openEditTrip = (trip: Trip) => {
-    setTripForm({
-      tripId: trip.tripId,
-      title: trip.title ?? "",
-      destination: trip.destination ?? "",
-      clientId: trip.clientId,
-      sellerId: trip.sellerId ?? "",
-      startDate: trip.startDate ?? "",
-      endDate: trip.endDate ?? "",
-      status: trip.status
-    });
-    setTripFormOpen(true);
-    setError("");
-  };
-
-  const saveClient = async () => {
-    const name = clientForm.name.trim();
-    const email = clientForm.email.trim().toLowerCase();
-    if (!name || !email) {
-      setError("Preencha nome e e-mail do cliente.");
-      return;
-    }
-
-    setIsSaving(true);
-    setError("");
+  const refresh = useCallback(() => run("refresh", async () => {
+    setLoadError("");
     try {
-      await adminApi.createClient({ name, email });
-      setClientForm({ name: "", email: "" });
-      setClientFormOpen(false);
-      setNotice("Cliente cadastrado. Enviamos um e-mail para ele definir a própria senha.");
-      await refresh();
-    } catch (caughtError) {
-      setError(getApiError(caughtError, "Não foi possível cadastrar o cliente."));
-    } finally {
-      setIsSaving(false);
+      const [nextClients, nextTrips] = await Promise.all([adminApi.listClients(), adminApi.listTrips()]);
+      setData({ clients: nextClients, trips: nextTrips });
+    } catch (error) {
+      setLoadError(getDisplayErrorMessage(error, { fallback: "Não foi possível carregar clientes e viagens." }));
     }
-  };
+  }), [run]);
 
-  const resendInvitation = async (client: AdminClient) => {
-    if (sendingClientId) return;
-    setSendingClientId(client.userId);
-    setError("");
-    setNotice("");
+  useEffect(() => { void refresh(); }, [refresh]);
+
+  const closePage = useCallback(() => {
+    if (operationRef.current === "save" || operationRef.current === "invite") return;
+    if (editor) setEditor(undefined);
+    else if (selectedClientId) setSelectedClientId(undefined);
+    else setTab("home");
+    setFeedback(undefined);
+  }, [editor, selectedClientId]);
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (!editor && !selectedClientId && tab === "home") return false;
+      closePage();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [closePage, editor, selectedClientId, tab]);
+
+  const clientById = useMemo(() => new Map(clients.map((client) => [client.clientId, client])), [clients]);
+  const tripsByClient = useMemo(() => {
+    const grouped = new Map<string, Trip[]>();
+    const newestFirst = [...trips].sort((a, b) => (b.startDate ?? "").localeCompare(a.startDate ?? ""));
+    for (const trip of newestFirst) {
+      const clientTrips = grouped.get(trip.clientId) ?? [];
+      clientTrips.push(trip);
+      grouped.set(trip.clientId, clientTrips);
+    }
+    return grouped;
+  }, [trips]);
+
+  const visibleClients = useMemo(() => clients
+    .filter((client) => matchesSearch(clientQuery, client.username, client.email))
+    .sort((a, b) => a.username.localeCompare(b.username, "pt-BR")), [clients, clientQuery]);
+  const visibleTrips = useMemo(() => trips
+    .filter((trip) => (!status || trip.status === status) &&
+      matchesSearch(tripQuery, trip.title, trip.destination, clientById.get(trip.clientId)?.username ?? trip.clientName))
+    .sort((a, b) => (b.startDate ?? "").localeCompare(a.startDate ?? "")), [trips, status, tripQuery, clientById]);
+  const upcomingTrips = useMemo(() => getUpcomingTrips(trips).slice(0, 3), [trips]);
+
+  const saveClient = (input: Parameters<typeof adminApi.createClient>[0]) => run("save", async () => {
+    const client = await adminApi.createClient(input);
+    setData((current) => ({
+      ...(current ?? emptyData),
+      clients: [client, ...(current?.clients ?? []).filter(({ clientId }) => clientId !== client.clientId)]
+    }));
+    setTab("clients");
+    setSelectedClientId(client.clientId);
+    setEditor(undefined);
+    setClientQuery("");
+    setFeedback({ message: "Cliente cadastrado. Convite de acesso enviado por e-mail.", success: true });
+  });
+
+  const saveTrip = (input: AdminTripInput) => run("save", async () => {
+    const trip = await adminApi.saveTrip(input);
+    setData((current) => ({
+      ...(current ?? emptyData),
+      trips: [trip, ...(current?.trips ?? []).filter(({ tripId }) => tripId !== trip.tripId)]
+    }));
+    if (!selectedClientId) {
+      setTab("trips");
+      setTripQuery("");
+      setStatus(undefined);
+    }
+    setEditor(undefined);
+    setFeedback({ message: input.tripId ? "Viagem atualizada." : "Viagem cadastrada.", success: true });
+  });
+
+  const resendInvite = (client: AdminClient) => run("invite", async () => {
+    setFeedback(undefined);
     try {
       await adminApi.resendActivationEmail(client.userId);
-      setNotice(`Convite reenviado para ${client.email}.`);
-    } catch (caughtError) {
-      setError(getApiError(caughtError, "Não foi possível reenviar o convite."));
-    } finally {
-      setSendingClientId(null);
+      setFeedback({ message: `Convite reenviado para ${client.email}.`, success: true });
+    } catch (error) {
+      setFeedback({ message: getDisplayErrorMessage(error, { fallback: "Não foi possível reenviar o convite." }), success: false });
     }
+  });
+
+  const openEditor = (next: Editor) => {
+    setFeedback(undefined);
+    setEditor(next);
   };
 
-  const saveTrip = async () => {
-    const client = assignableClients.find((item) => item.clientId === tripForm.clientId);
-    if (!tripForm.title.trim() || !tripForm.destination.trim() || !tripForm.startDate || !tripForm.endDate || !client) {
-      setError("Informe título, destino, datas e selecione um cliente cadastrado.");
-      return;
-    }
-    if (tripForm.endDate < tripForm.startDate) {
-      setError("A data final deve ser igual ou posterior à data inicial.");
-      return;
+  const selectedClient = selectedClientId ? clientById.get(selectedClientId) : undefined;
+  const isRefreshing = operation === "refresh";
+  const isSaving = operation === "save";
+  const isInviting = operation === "invite";
+  const loading = !data && !loadError;
+  const actionsDisabled = !data || Boolean(operation);
+  const showBack = Boolean(editor || selectedClientId);
+  const heading = editor?.type === "client" ? "Novo cliente" : editor?.type === "trip"
+    ? (editor.trip ? "Editar viagem" : "Nova viagem")
+    : "Ficha do cliente";
+
+  const messages = (
+    <>
+      {loadError && !editor ? <Feedback message={loadError} onRetry={() => void refresh()} /> : null}
+      {feedback ? <Feedback message={feedback.message} success={feedback.success} /> : null}
+    </>
+  );
+
+  const renderTrip = (trip: Trip, showClient: boolean) => (
+    <TripCard
+      key={trip.tripId}
+      trip={trip}
+      clientName={showClient ? clientById.get(trip.clientId)?.username ?? trip.clientName : undefined}
+      onPress={() => openEditor({ type: "trip", trip })}
+    />
+  );
+
+  const renderContent = () => {
+    if (editor) {
+      return (
+        <ScrollView key={editor.type} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets contentContainerStyle={[styles.frame, styles.content]}>
+          {editor.type === "client" ? (
+            <ClientForm onSave={saveClient} onCancel={closePage} busy={isSaving} disabled={actionsDisabled} />
+          ) : (
+            <TripForm
+              clients={clients}
+              existing={editor.trip}
+              presetClient={editor.presetClient}
+              onSave={saveTrip}
+              onCancel={closePage}
+              onAddClient={() => openEditor({ type: "client" })}
+              busy={isSaving}
+              disabled={actionsDisabled}
+            />
+          )}
+        </ScrollView>
+      );
     }
 
-    setIsSaving(true);
-    setError("");
-    try {
-      await adminApi.saveTrip({
-        ...(tripForm.tripId ? { tripId: tripForm.tripId } : {}),
-        title: tripForm.title.trim(),
-        destination: tripForm.destination.trim(),
-        clientId: client.clientId,
-        ...(tripForm.sellerId ? { sellerId: tripForm.sellerId } : {}),
-        clientName: client.username,
-        startDate: tripForm.startDate,
-        endDate: tripForm.endDate,
-        status: tripForm.status
-      });
-      setTripFormOpen(false);
-      setTripForm(emptyTripForm());
-      setNotice(tripForm.tripId ? "Viagem atualizada com sucesso." : "Viagem cadastrada com sucesso.");
-      await refresh();
-    } catch (caughtError) {
-      setError(getApiError(caughtError, "Não foi possível salvar a viagem."));
-    } finally {
-      setIsSaving(false);
+    if (selectedClientId) {
+      const clientTrips = tripsByClient.get(selectedClientId) ?? [];
+      return (
+        <FlatList
+          key={selectedClientId}
+          data={clientTrips}
+          keyExtractor={({ tripId }) => tripId}
+          renderItem={({ item }) => renderTrip(item, false)}
+          onRefresh={() => void refresh()}
+          refreshing={isRefreshing}
+          contentContainerStyle={[styles.frame, styles.content]}
+          ListHeaderComponent={
+            <>
+              {messages}
+              {selectedClient ? (
+                <View style={styles.box}>
+                  <View style={styles.row}>
+                    <Avatar name={selectedClient.username} />
+                    <View style={styles.grow}>
+                      <Text accessibilityRole="header" style={styles.sectionTitle}>{selectedClient.username}</Text>
+                      {selectedClient.email ? <Text style={styles.caption}>{selectedClient.email}</Text> : null}
+                    </View>
+                  </View>
+                  <ClientBadge client={selectedClient} />
+                  {selectedClient.active && selectedClient.passwordSetupRequired ? (
+                    <Button label="Reenviar convite" variant="secondary" disabled={Boolean(operation)} busy={isInviting} onPress={() => void resendInvite(selectedClient)} />
+                  ) : null}
+                </View>
+              ) : <EmptyState label="Cliente indisponível." />}
+              <View style={styles.sectionHeading}>
+                <Text accessibilityRole="header" style={styles.sectionTitle}>Histórico de viagens</Text>
+                {selectedClient?.active ? (
+                  <Button label="+ Nova viagem" disabled={actionsDisabled} onPress={() => openEditor({ type: "trip", presetClient: selectedClient })} />
+                ) : null}
+              </View>
+            </>
+          }
+          ListEmptyComponent={<EmptyState label="Este cliente ainda não tem viagens cadastradas." />}
+        />
+      );
     }
-  };
 
-  const setTab = (tab: AdminTab) => {
-    setActiveTab(tab);
-    setNotice("");
-    setError("");
+    if (tab === "clients") {
+      return (
+        <FlatList
+          key="clients"
+          data={visibleClients}
+          keyExtractor={({ clientId }) => clientId}
+          onRefresh={() => void refresh()}
+          refreshing={isRefreshing}
+          keyboardShouldPersistTaps="handled"
+          automaticallyAdjustKeyboardInsets
+          contentContainerStyle={[styles.frame, styles.content]}
+          ListHeaderComponent={
+            <>
+              {messages}
+              <View style={styles.sectionHeading}>
+                <Text accessibilityRole="header" style={styles.pageTitle}>Clientes</Text>
+                <Button label="+ Novo cliente" disabled={actionsDisabled} onPress={() => openEditor({ type: "client" })} />
+              </View>
+              <SearchInput label="Buscar por nome ou e-mail" value={clientQuery} onChange={setClientQuery} />
+            </>
+          }
+          renderItem={({ item }) => (
+            <ClientCard
+              client={item}
+              tripCount={tripsByClient.get(item.clientId)?.length ?? 0}
+              onPress={() => { setFeedback(undefined); setSelectedClientId(item.clientId); }}
+            />
+          )}
+          ListEmptyComponent={data ? <EmptyState label={clientQuery.trim() ? "Nenhum cliente encontrado." : "Nenhum cliente cadastrado."} /> : null}
+        />
+      );
+    }
+
+    if (tab === "trips") {
+      return (
+        <FlatList
+          key="trips"
+          data={visibleTrips}
+          keyExtractor={({ tripId }) => tripId}
+          onRefresh={() => void refresh()}
+          refreshing={isRefreshing}
+          keyboardShouldPersistTaps="handled"
+          automaticallyAdjustKeyboardInsets
+          contentContainerStyle={[styles.frame, styles.content]}
+          ListHeaderComponent={
+            <>
+              {messages}
+              <View style={styles.sectionHeading}>
+                <Text accessibilityRole="header" style={styles.pageTitle}>Viagens</Text>
+                <Button label="+ Nova viagem" disabled={actionsDisabled} onPress={() => openEditor({ type: "trip" })} />
+              </View>
+              <SearchInput label="Buscar por viagem, destino ou cliente" value={tripQuery} onChange={setTripQuery} />
+              <View style={styles.chips}>
+                <Chip label="Todas" selected={!status} onPress={() => setStatus(undefined)} />
+                {tripStatusOptions.map((option) => (
+                  <Chip key={option.value} label={option.label} selected={status === option.value} onPress={() => setStatus(option.value)} />
+                ))}
+              </View>
+            </>
+          }
+          renderItem={({ item }) => renderTrip(item, true)}
+          ListEmptyComponent={data ? <EmptyState label={status || tripQuery.trim() ? "Nenhuma viagem encontrada." : "Nenhuma viagem cadastrada."} /> : null}
+        />
+      );
+    }
+
+    const firstName = username && !username.includes("@") ? username.trim().split(/\s+/)[0] : "";
+    const stats = [
+      { value: clients.length, label: "Clientes" },
+      { value: trips.filter((trip) => trip.status === "CONFIRMED").length, label: "Confirmadas" },
+      { value: trips.filter((trip) => trip.status === "IN_PROGRESS").length, label: "Em viagem" }
+    ];
+    return (
+      <ScrollView
+        key="home"
+        contentContainerStyle={[styles.frame, styles.content]}
+        refreshControl={<RefreshControl refreshing={isRefreshing} onRefresh={() => void refresh()} tintColor={colors.brand} />}
+      >
+        {messages}
+        <ImageBackground source={cover} style={styles.hero} resizeMode="cover">
+          <View style={styles.heroBody}>
+            <Text accessibilityRole="header" style={styles.heroTitle}>{firstName ? `Olá, ${firstName}` : "Visão geral"}</Text>
+            <Button label="+ Novo cliente" variant="gold" disabled={actionsDisabled} onPress={() => openEditor({ type: "client" })} />
+          </View>
+        </ImageBackground>
+        <View style={styles.stats}>
+          {stats.map(({ value, label }) => (
+            <View key={label} style={styles.stat}>
+              <Text style={styles.statValue}>{data ? value : "—"}</Text>
+              <Text style={styles.statLabel}>{label}</Text>
+            </View>
+          ))}
+        </View>
+        <View style={styles.sectionHeading}>
+          <Text accessibilityRole="header" style={styles.sectionTitle}>Próximas saídas</Text>
+          <Button label="+ Nova viagem" variant="secondary" disabled={actionsDisabled} onPress={() => openEditor({ type: "trip" })} />
+        </View>
+        {loading ? <ActivityIndicator accessibilityLabel="Carregando dados do CRM" color={colors.brand} /> : null}
+        {data && upcomingTrips.length === 0 ? <EmptyState label="Nenhuma saída prevista." /> : null}
+        {upcomingTrips.map((trip) => renderTrip(trip, true))}
+      </ScrollView>
+    );
   };
 
   return (
     <View style={styles.screen}>
       <View style={styles.header}>
-        <View style={styles.headerText}>
-          <Text style={styles.kicker}>CASA FORTE · ADMINISTRAÇÃO</Text>
-          <Text style={styles.title}>Olá, {username?.trim() || "administrador"}</Text>
-        </View>
-        <Pressable accessibilityRole="button" onPress={() => Alert.alert("Sair", "Deseja sair do painel?", [
-          { text: "Cancelar", style: "cancel" },
-          { text: "Sair", style: "destructive", onPress: onSignOut }
-        ])} style={styles.signOutButton}>
-          <Text style={styles.signOutText}>Sair</Text>
-        </Pressable>
-      </View>
-
-      <View style={styles.tabs} accessibilityRole="tablist">
-        {([
-          ["home", "Visão geral"],
-          ["clients", "Clientes"],
-          ["trips", "Viagens"]
-        ] as const).map(([tab, label]) => (
-          <Pressable
-            accessibilityRole="tab"
-            accessibilityState={{ selected: activeTab === tab }}
-            key={tab}
-            onPress={() => setTab(tab)}
-            style={[styles.tab, activeTab === tab && styles.activeTab]}
-          >
-            <Text style={[styles.tabText, activeTab === tab && styles.activeTabText]}>{label}</Text>
-          </Pressable>
-        ))}
-      </View>
-
-      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        {error ? (
-          <View accessibilityRole="alert" style={styles.errorCard}>
-            <Text style={styles.errorText}>{error}</Text>
-            <Pressable accessibilityRole="button" onPress={() => void refresh()} style={styles.retryButton}>
-              <Text style={styles.retryText}>Tentar novamente</Text>
-            </Pressable>
+        <View style={[styles.headerRow, styles.frame]}>
+          {showBack ? <BackButton onPress={closePage} disabled={isSaving || isInviting} /> : (
+            <View style={styles.brandTile}><Image source={symbol} style={styles.logo} resizeMode="contain" /></View>
+          )}
+          <View style={styles.headerContent}>
+            <Text style={styles.headerCaption}>Casa Forte Turismo</Text>
+            <Text accessibilityRole="header" style={styles.headerTitle}>{showBack ? heading : "CRM de viagens"}</Text>
           </View>
-        ) : null}
-        {notice ? <Text accessibilityRole="alert" style={styles.successCard}>{notice}</Text> : null}
-
-        {activeTab === "home" ? (
-          <>
-            <Text style={styles.sectionTitle}>Resumo da operação</Text>
-            <View style={styles.statsRow}>
-              <View style={styles.statCard}><Text style={styles.statValue}>{isLoading ? "—" : clients.length}</Text><Text style={styles.statLabel}>Clientes</Text></View>
-              <View style={styles.statCard}><Text style={styles.statValue}>{isLoading ? "—" : trips.length}</Text><Text style={styles.statLabel}>Viagens</Text></View>
-              <View style={styles.statCard}><Text style={styles.statValue}>{isLoading ? "—" : trips.filter((trip) => trip.status === "IN_PROGRESS").length}</Text><Text style={styles.statLabel}>Em viagem</Text></View>
-            </View>
-            <Text style={styles.sectionTitle}>Acessos rápidos</Text>
-            <View style={styles.actionRow}>
-              <Pressable accessibilityRole="button" onPress={() => { setTab("clients"); setClientFormOpen(true); }} style={styles.actionCard}>
-                <Text style={styles.actionTitle}>Novo cliente</Text>
-                <Text style={styles.actionCaption}>Criar conta e liberar acesso</Text>
-              </Pressable>
-              <Pressable accessibilityRole="button" onPress={() => { setTab("trips"); openNewTrip(); }} style={styles.actionCard}>
-                <Text style={styles.actionTitle}>Nova viagem</Text>
-                <Text style={styles.actionCaption}>Vincular a um cliente</Text>
-              </Pressable>
-            </View>
-            <Text style={styles.sectionTitle}>Próximas viagens</Text>
-            {isLoading ? <LoadingState label="Carregando viagens..." /> : null}
-            {!isLoading && trips.length === 0 ? <EmptyState label="Ainda não há viagens cadastradas." /> : null}
-            {[...trips].sort((a, b) => (a.startDate ?? "").localeCompare(b.startDate ?? "")).slice(0, 5).map((trip) => (
-              <TripCard key={trip.tripId} trip={trip} onEdit={() => { setTab("trips"); openEditTrip(trip); }} />
-            ))}
-          </>
-        ) : null}
-
-        {activeTab === "clients" ? (
-          <>
-            <View style={styles.sectionHeader}>
-              <View><Text style={styles.sectionTitle}>Clientes</Text><Text style={styles.sectionCaption}>{clients.length} contas cadastradas</Text></View>
-              <Pressable accessibilityRole="button" onPress={() => { setClientFormOpen((open) => { if (open) setClientForm({ name: "", email: "" }); return !open; }); setError(""); }} style={styles.primaryButton}>
-                <Text style={styles.primaryButtonText}>{clientFormOpen ? "Fechar" : "Novo cliente"}</Text>
-              </Pressable>
-            </View>
-            {clientFormOpen ? (
-              <View style={styles.formCard}>
-                <Text style={styles.formTitle}>Cadastrar cliente</Text>
-                <LabeledInput label="Nome" value={clientForm.name} onChangeText={(name) => setClientForm((current) => ({ ...current, name }))} />
-                <LabeledInput label="E-mail" keyboardType="email-address" autoCapitalize="none" value={clientForm.email} onChangeText={(email) => setClientForm((current) => ({ ...current, email }))} />
-                <Text style={styles.helperText}>O cliente receberá um e-mail para definir a própria senha e acessar o app ou o portal.</Text>
-                <FormButtons onCancel={() => { setClientFormOpen(false); setClientForm({ name: "", email: "" }); }} onSave={() => void saveClient()} isSaving={isSaving} saveLabel="Cadastrar e enviar convite" />
-              </View>
-            ) : null}
-            {isLoading ? <LoadingState label="Carregando clientes..." /> : null}
-            {!isLoading && !error && clients.length === 0 ? <EmptyState label="Nenhum cliente cadastrado." /> : null}
-            {clientsWithTripCount.map((client) => (
-              <View key={client.userId} style={styles.clientCard}>
-                <View style={styles.avatar}><Text style={styles.avatarText}>{client.username.charAt(0).toUpperCase()}</Text></View>
-                <View style={styles.cardBody}>
-                  <Text style={styles.cardTitle}>{client.username}</Text>
-                  <Text style={styles.cardCaption}>{client.email}</Text>
-                  <Text style={styles.clientMeta}>{client.tripCount} {client.tripCount === 1 ? "viagem" : "viagens"} · {client.active ? "Ativo" : "Inativo"}</Text>
-                  {client.passwordSetupRequired ? <Text style={styles.helperText}>Aguardando definição de senha</Text> : null}
-                  {client.passwordSetupRequired && client.active ? (
-                    <Pressable accessibilityRole="button" accessibilityState={{ disabled: sendingClientId !== null }} disabled={sendingClientId !== null} onPress={() => void resendInvitation(client)} style={styles.primaryButton}>
-                      <Text style={styles.primaryButtonText}>{sendingClientId === client.userId ? "Enviando..." : "Reenviar e-mail de ativação"}</Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              </View>
-            ))}
-          </>
-        ) : null}
-
-        {activeTab === "trips" ? (
-          <>
-            <View style={styles.sectionHeader}>
-              <View><Text style={styles.sectionTitle}>Viagens</Text><Text style={styles.sectionCaption}>{trips.length} viagens cadastradas</Text></View>
-              <Pressable accessibilityRole="button" onPress={openNewTrip} style={styles.primaryButton}>
-                <Text style={styles.primaryButtonText}>Nova viagem</Text>
-              </Pressable>
-            </View>
-            {tripFormOpen ? (
-              <View style={styles.formCard}>
-                <Text style={styles.formTitle}>{tripForm.tripId ? "Editar viagem" : "Cadastrar viagem"}</Text>
-                <LabeledInput label="Título" value={tripForm.title} onChangeText={(title) => setTripForm((current) => ({ ...current, title }))} />
-                <LabeledInput label="Destino" value={tripForm.destination} onChangeText={(destination) => setTripForm((current) => ({ ...current, destination }))} />
-                <Text style={styles.inputLabel}>Cliente vinculado</Text>
-                {assignableClients.length === 0 ? (
-                  <View style={styles.inlineNotice}>
-                    <Text style={styles.inlineNoticeText}>Não há clientes ativos disponíveis para vincular a uma viagem.</Text>
-                    <Pressable accessibilityRole="button" onPress={() => { setActiveTab("clients"); setClientFormOpen(true); }}><Text style={styles.inlineLink}>Cadastrar cliente</Text></Pressable>
-                  </View>
-                ) : (
-                  <View style={styles.clientChoices}>
-                    {assignableClients.map((client) => (
-                      <Pressable
-                        accessibilityRole="radio"
-                        accessibilityState={{ selected: tripForm.clientId === client.clientId }}
-                        key={client.clientId}
-                        onPress={() => setTripForm((current) => ({ ...current, clientId: client.clientId }))}
-                        style={[styles.clientChoice, tripForm.clientId === client.clientId && styles.clientChoiceSelected]}
-                      >
-                        <Text style={[styles.clientChoiceText, tripForm.clientId === client.clientId && styles.clientChoiceTextSelected]}>{client.username}</Text>
-                        <Text style={[styles.clientChoiceEmail, tripForm.clientId === client.clientId && styles.clientChoiceTextSelected]}>{client.email}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                )}
-                <Text style={styles.inputLabel}>Vendedor responsável</Text>
-                <View style={styles.clientChoices}>
-                  {(!tripForm.tripId || !tripForm.sellerId) ? (
-                    <Pressable
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected: !tripForm.sellerId }}
-                      onPress={() => setTripForm((current) => ({ ...current, sellerId: "" }))}
-                      style={[styles.clientChoice, !tripForm.sellerId && styles.clientChoiceSelected]}
-                    >
-                      <Text style={[styles.clientChoiceText, !tripForm.sellerId && styles.clientChoiceTextSelected]}>Sem vendedor atribuído</Text>
-                      <Text style={[styles.clientChoiceEmail, !tripForm.sellerId && styles.clientChoiceTextSelected]}>A viagem não fará parte de uma carteira de vendedor.</Text>
-                    </Pressable>
-                  ) : null}
-                  {sellers.map((seller) => (
-                    <Pressable
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected: tripForm.sellerId === seller.userId }}
-                      key={seller.userId}
-                      onPress={() => setTripForm((current) => ({ ...current, sellerId: seller.userId }))}
-                      style={[styles.clientChoice, tripForm.sellerId === seller.userId && styles.clientChoiceSelected]}
-                    >
-                      <Text style={[styles.clientChoiceText, tripForm.sellerId === seller.userId && styles.clientChoiceTextSelected]}>{seller.username}</Text>
-                      <Text style={[styles.clientChoiceEmail, tripForm.sellerId === seller.userId && styles.clientChoiceTextSelected]}>{seller.email}</Text>
-                    </Pressable>
-                  ))}
-                  {sellers.length === 0 ? <Text style={styles.helperText}>Não há vendedores cadastrados. Você pode deixar a viagem sem vendedor atribuído.</Text> : null}
-                </View>
-                <View style={styles.dateRow}>
-                  <LabeledInput label="Início (AAAA-MM-DD)" value={tripForm.startDate} onChangeText={(startDate) => setTripForm((current) => ({ ...current, startDate }))} />
-                  <LabeledInput label="Fim (AAAA-MM-DD)" value={tripForm.endDate} onChangeText={(endDate) => setTripForm((current) => ({ ...current, endDate }))} />
-                </View>
-                <Text style={styles.inputLabel}>Status</Text>
-                <View style={styles.statusChoices}>
-                  {tripStatusOptions.map((status) => (
-                    <Pressable
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected: tripForm.status === status.value }}
-                      key={status.value}
-                      onPress={() => setTripForm((current) => ({ ...current, status: status.value }))}
-                      style={[styles.statusChoice, tripForm.status === status.value && styles.statusChoiceSelected]}
-                    >
-                      <Text style={[styles.statusChoiceText, tripForm.status === status.value && styles.statusChoiceTextSelected]}>{status.label}</Text>
-                    </Pressable>
-                  ))}
-                </View>
-                <FormButtons onCancel={() => setTripFormOpen(false)} onSave={() => void saveTrip()} isSaving={isSaving} saveLabel={tripForm.tripId ? "Salvar alterações" : "Cadastrar viagem"} disabled={assignableClients.length === 0} />
-              </View>
-            ) : null}
-            {isLoading ? <LoadingState label="Carregando viagens..." /> : null}
-            {!isLoading && !error && trips.length === 0 ? <EmptyState label="Nenhuma viagem cadastrada." /> : null}
-            {[...trips].sort((a, b) => (a.startDate ?? "").localeCompare(b.startDate ?? "")).map((trip) => (
-              <TripCard key={trip.tripId} trip={trip} onEdit={() => openEditTrip(trip)} />
-            ))}
-          </>
-        ) : null}
-      </ScrollView>
-    </View>
-  );
-};
-
-export const SellerAccessScreen = ({ username, onSignOut }: { username?: string; onSignOut: () => void }) => (
-  <View style={styles.screen}>
-    <View style={styles.header}><View style={styles.headerText}><Text style={styles.kicker}>CASA FORTE · ACESSO WEB</Text><Text style={styles.title}>Olá, {username?.trim() || "vendedor"}</Text></View></View>
-    <View style={styles.sellerNotice}>
-      <Text style={styles.sectionTitle}>Use o painel web</Text>
-      <Text style={styles.sectionCaption}>O app mobile está disponível para clientes e administradores. Vendedores devem acessar suas viagens pelo painel web.</Text>
-      <Pressable accessibilityRole="button" onPress={onSignOut} style={styles.primaryButton}><Text style={styles.primaryButtonText}>Sair</Text></Pressable>
-    </View>
-  </View>
-);
-
-const LoadingState = ({ label }: { label: string }) => (
-  <View accessibilityRole="progressbar" style={styles.stateCard}><ActivityIndicator color="#5A1B1A" /><Text style={styles.stateText}>{label}</Text></View>
-);
-
-const EmptyState = ({ label }: { label: string }) => <Text style={styles.stateCard}>{label}</Text>;
-
-const LabeledInput = ({
-  label,
-  value,
-  onChangeText,
-  keyboardType,
-  autoCapitalize,
-  secureTextEntry
-}: {
-  label: string;
-  value: string;
-  onChangeText: (value: string) => void;
-  keyboardType?: "default" | "email-address";
-  autoCapitalize?: "none" | "sentences";
-  secureTextEntry?: boolean;
-}) => (
-  <View style={styles.inputGroup}>
-    <Text style={styles.inputLabel}>{label}</Text>
-    <TextInput
-      accessibilityLabel={label}
-      autoCapitalize={autoCapitalize ?? "sentences"}
-      autoCorrect={false}
-      keyboardType={keyboardType ?? "default"}
-      onChangeText={onChangeText}
-      secureTextEntry={secureTextEntry}
-      style={styles.input}
-      value={value}
-    />
-  </View>
-);
-
-const FormButtons = ({
-  onCancel,
-  onSave,
-  isSaving,
-  saveLabel,
-  disabled = false
-}: {
-  onCancel: () => void;
-  onSave: () => void;
-  isSaving: boolean;
-  saveLabel: string;
-  disabled?: boolean;
-}) => (
-  <View style={styles.formActions}>
-    <Pressable accessibilityRole="button" disabled={isSaving} onPress={onCancel} style={styles.secondaryButton}><Text style={styles.secondaryButtonText}>Cancelar</Text></Pressable>
-    <Pressable accessibilityRole="button" accessibilityState={{ disabled: disabled || isSaving }} disabled={disabled || isSaving} onPress={onSave} style={[styles.primaryButton, (disabled || isSaving) && styles.disabledButton]}>
-      {isSaving ? <ActivityIndicator color="#FFFFFF" size="small" /> : <Text style={styles.primaryButtonText}>{saveLabel}</Text>}
-    </Pressable>
-  </View>
-);
-
-const TripCard = ({ trip, onEdit }: { trip: Trip; onEdit: () => void }) => {
-  const statusLabel = tripStatusOptions.find((status) => status.value === trip.status)?.label ?? trip.status;
-  return (
-    <View style={styles.tripCard}>
-      <View style={styles.tripCardTop}>
-        <View style={styles.cardBody}>
-          <Text style={styles.cardTitle}>{trip.destination || "Destino a confirmar"}</Text>
-          <Text style={styles.cardCaption}>{trip.title}</Text>
+          {!showBack ? (
+            <Button label="Sair" variant="secondary" onPress={() => Alert.alert("Sair do CRM", "Deseja encerrar a sessão?", [
+              { text: "Cancelar", style: "cancel" },
+              { text: "Sair", style: "destructive", onPress: onSignOut }
+            ])} />
+          ) : null}
         </View>
-        <Text style={styles.statusBadge}>{statusLabel}</Text>
       </View>
-      <Text style={styles.tripClient}>{trip.clientName || trip.clientId}</Text>
-      <Text style={styles.tripDate}>{formatTripDate(trip.startDate)} a {formatTripDate(trip.endDate)}</Text>
-      <Pressable accessibilityRole="button" onPress={onEdit} style={styles.editButton}><Text style={styles.editButtonText}>Editar viagem</Text></Pressable>
+      <View style={styles.scroll}>{renderContent()}</View>
+      {!showBack ? (
+        <View accessibilityRole="tablist" style={styles.nav}>
+          <View style={[styles.navRow, styles.frame]}>
+            {tabs.map(({ id, label }) => (
+              <Pressable
+                key={id}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: tab === id }}
+                onPress={() => { setTab(id); setFeedback(undefined); }}
+                style={styles.navItem}
+              >
+                <View style={[styles.navIcon, tab === id && styles.navIconActive]}>
+                  <Image source={icons[id]} style={styles.icon} />
+                </View>
+                <Text style={[styles.navText, tab === id && styles.navTextActive]}>{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 };
 
-const styles = StyleSheet.create({
-  screen: { backgroundColor: "#F5F1EA", flex: 1 },
-  header: { alignItems: "center", backgroundColor: "#FFFCF7", borderBottomColor: "#E4D9CF", borderBottomWidth: 1, flexDirection: "row", justifyContent: "space-between", paddingHorizontal: 20, paddingVertical: 16 },
-  headerText: { flex: 1, minWidth: 0 },
-  kicker: { color: "#8C6B36", fontSize: 10, fontWeight: "800", letterSpacing: 1.2 },
-  title: { color: "#2B211F", fontSize: 20, fontWeight: "900", marginTop: 5 },
-  signOutButton: { backgroundColor: "#F5F1EA", borderRadius: 12, marginLeft: 10, paddingHorizontal: 14, paddingVertical: 10 },
-  signOutText: { color: "#5A1B1A", fontSize: 13, fontWeight: "800" },
-  tabs: { backgroundColor: "#FFFCF7", flexDirection: "row", gap: 6, paddingHorizontal: 12, paddingVertical: 10 },
-  tab: { alignItems: "center", borderRadius: 12, flex: 1, paddingHorizontal: 6, paddingVertical: 11 },
-  activeTab: { backgroundColor: "#5A1B1A" },
-  tabText: { color: "#635750", fontSize: 12, fontWeight: "800" },
-  activeTabText: { color: "#FFFFFF" },
-  content: { padding: 16, paddingBottom: 30 },
-  sectionTitle: { color: "#2B211F", fontSize: 17, fontWeight: "900", marginBottom: 12 },
-  sectionCaption: { color: "#635750", fontSize: 12, fontWeight: "600", lineHeight: 18 },
-  statsRow: { flexDirection: "row", gap: 9, marginBottom: 24 },
-  statCard: { backgroundColor: "#FFFCF7", borderColor: "#E4D9CF", borderRadius: 16, borderWidth: 1, flex: 1, minHeight: 86, padding: 13 },
-  statValue: { color: "#5A1B1A", fontSize: 24, fontWeight: "900" },
-  statLabel: { color: "#635750", fontSize: 11, fontWeight: "700", marginTop: 5 },
-  actionRow: { flexDirection: "row", gap: 10, marginBottom: 24 },
-  actionCard: { backgroundColor: "#5A1B1A", borderRadius: 16, flex: 1, minHeight: 100, padding: 14 },
-  actionTitle: { color: "#FFFFFF", fontSize: 14, fontWeight: "900" },
-  actionCaption: { color: "#F2DFD4", fontSize: 11, fontWeight: "600", lineHeight: 16, marginTop: 7 },
-  sectionHeader: { alignItems: "center", flexDirection: "row", justifyContent: "space-between", marginBottom: 14 },
-  primaryButton: { alignItems: "center", backgroundColor: "#5A1B1A", borderRadius: 12, justifyContent: "center", minHeight: 42, paddingHorizontal: 14, paddingVertical: 10 },
-  primaryButtonText: { color: "#FFFFFF", fontSize: 12, fontWeight: "900", textAlign: "center" },
-  formCard: { backgroundColor: "#FFFCF7", borderColor: "#E4D9CF", borderRadius: 18, borderWidth: 1, marginBottom: 16, padding: 15 },
-  formTitle: { color: "#2B211F", fontSize: 16, fontWeight: "900", marginBottom: 12 },
-  inputGroup: { flex: 1, marginBottom: 12 },
-  inputLabel: { color: "#635750", fontSize: 11, fontWeight: "800", marginBottom: 6 },
-  input: { backgroundColor: "#FFFFFF", borderColor: "#E4D9CF", borderRadius: 11, borderWidth: 1, color: "#2B211F", fontSize: 14, minHeight: 45, paddingHorizontal: 12, paddingVertical: 10 },
-  helperText: { color: "#635750", fontSize: 11, lineHeight: 16, marginBottom: 12, marginTop: -4 },
-  formActions: { flexDirection: "row", gap: 9, justifyContent: "flex-end", marginTop: 4 },
-  secondaryButton: { alignItems: "center", backgroundColor: "#F5F1EA", borderRadius: 12, justifyContent: "center", minHeight: 42, paddingHorizontal: 14 },
-  secondaryButtonText: { color: "#5A1B1A", fontSize: 12, fontWeight: "800" },
-  disabledButton: { opacity: 0.55 },
-  clientCard: { alignItems: "center", backgroundColor: "#FFFCF7", borderColor: "#E4D9CF", borderRadius: 16, borderWidth: 1, flexDirection: "row", marginBottom: 10, padding: 13 },
-  avatar: { alignItems: "center", backgroundColor: "#5A1B1A", borderRadius: 22, height: 44, justifyContent: "center", marginRight: 12, width: 44 },
-  avatarText: { color: "#FFFFFF", fontSize: 17, fontWeight: "900" },
-  cardBody: { flex: 1, minWidth: 0 },
-  cardTitle: { color: "#2B211F", fontSize: 14, fontWeight: "900" },
-  cardCaption: { color: "#635750", fontSize: 11, fontWeight: "600", marginTop: 3 },
-  clientMeta: { color: "#5A1B1A", fontSize: 10, fontWeight: "800", marginTop: 6 },
-  tripCard: { backgroundColor: "#FFFCF7", borderColor: "#E4D9CF", borderRadius: 16, borderWidth: 1, marginBottom: 10, padding: 14 },
-  tripCardTop: { alignItems: "flex-start", flexDirection: "row", gap: 8, justifyContent: "space-between" },
-  statusBadge: { backgroundColor: "#F5F1EA", borderRadius: 20, color: "#5A1B1A", fontSize: 9, fontWeight: "900", overflow: "hidden", paddingHorizontal: 8, paddingVertical: 5 },
-  tripClient: { color: "#2B211F", fontSize: 11, fontWeight: "800", marginTop: 10 },
-  tripDate: { color: "#635750", fontSize: 11, fontWeight: "600", marginTop: 4 },
-  editButton: { alignSelf: "flex-start", marginTop: 11, paddingVertical: 5 },
-  editButtonText: { color: "#5A1B1A", fontSize: 11, fontWeight: "900" },
-  stateCard: { alignItems: "center", backgroundColor: "#FFFCF7", borderColor: "#E4D9CF", borderRadius: 15, borderWidth: 1, color: "#635750", flexDirection: "row", gap: 9, justifyContent: "center", marginBottom: 10, padding: 17, textAlign: "center" },
-  stateText: { color: "#635750", fontSize: 12, fontWeight: "700" },
-  errorCard: { backgroundColor: "#FFF1F0", borderColor: "#E8C6C2", borderRadius: 15, borderWidth: 1, marginBottom: 14, padding: 12 },
-  errorText: { color: "#923B35", fontSize: 12, fontWeight: "700", lineHeight: 18 },
-  retryButton: { alignSelf: "flex-start", marginTop: 8, paddingVertical: 4 },
-  retryText: { color: "#5A1B1A", fontSize: 12, fontWeight: "900" },
-  successCard: { backgroundColor: "#EAF4EE", borderRadius: 12, color: "#276A4B", fontSize: 12, fontWeight: "800", marginBottom: 12, padding: 12 },
-  inlineNotice: { backgroundColor: "#F5F1EA", borderRadius: 12, marginBottom: 12, padding: 12 },
-  inlineNoticeText: { color: "#635750", fontSize: 12, lineHeight: 18 },
-  inlineLink: { color: "#5A1B1A", fontSize: 12, fontWeight: "900", marginTop: 8 },
-  clientChoices: { gap: 7, marginBottom: 12, maxHeight: 190 },
-  clientChoice: { backgroundColor: "#FFFFFF", borderColor: "#E4D9CF", borderRadius: 12, borderWidth: 1, padding: 10 },
-  clientChoiceSelected: { backgroundColor: "#5A1B1A", borderColor: "#5A1B1A" },
-  clientChoiceText: { color: "#2B211F", fontSize: 12, fontWeight: "900" },
-  clientChoiceEmail: { color: "#635750", fontSize: 10, fontWeight: "600", marginTop: 3 },
-  clientChoiceTextSelected: { color: "#FFFFFF" },
-  dateRow: { flexDirection: "row", gap: 8 },
-  statusChoices: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 14 },
-  statusChoice: { backgroundColor: "#F5F1EA", borderColor: "#E4D9CF", borderRadius: 20, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 8 },
-  statusChoiceSelected: { backgroundColor: "#5A1B1A", borderColor: "#5A1B1A" },
-  statusChoiceText: { color: "#635750", fontSize: 10, fontWeight: "800" },
-  statusChoiceTextSelected: { color: "#FFFFFF" },
-  sellerNotice: { backgroundColor: "#FFFCF7", borderColor: "#E4D9CF", borderRadius: 18, borderWidth: 1, margin: 16, padding: 18 }
-});
+export const SellerAccessScreen = ({ username, onSignOut }: AccountScreenProps) => (
+  <View style={styles.screen}>
+    <View style={styles.header}>
+      <View style={[styles.headerRow, styles.frame]}>
+        <View style={styles.headerContent}>
+          <Text style={styles.headerCaption}>Casa Forte Turismo</Text>
+          <Text style={styles.headerTitle}>Olá, {username?.trim() || "vendedor"}</Text>
+        </View>
+      </View>
+    </View>
+    <View style={[styles.frame, styles.content]}>
+      <View style={styles.box}>
+        <Text style={styles.sectionTitle}>Use o painel web</Text>
+        <Text style={styles.caption}>O app mobile está disponível para clientes e administradores. Vendedores devem acessar suas viagens pelo painel web.</Text>
+        <Button label="Sair" onPress={onSignOut} />
+      </View>
+    </View>
+  </View>
+);

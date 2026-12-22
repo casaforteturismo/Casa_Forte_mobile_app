@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: casa-forte-api-staging
+    runtime: node
+    plan: starter
+    region: ohio
+    buildFilter:
+      paths:
+        - backend/itinerary-service/**
+        - web/**
+        - contracts/**
+        - render.yaml
+    buildCommand: npm ci --prefix backend/itinerary-service && npm ci --prefix web && npm run build --prefix web && npm run build --prefix backend/itinerary-service
+    startCommand: node backend/itinerary-service/dist/local-server.js
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_HOSTING_MODE
+        value: render
+      - key: DATABASE_URL
+        sync: false
+      - key: LOCAL_PUBLIC_BASE_URL
+        sync: false
+      - key: CLIENT_ACTIVATION_BASE_URL
+        sync: false
+      - key: LOCAL_BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: LOCAL_BOOTSTRAP_ADMIN_NAME
+        value: Administrador Casa Forte
+      - key: LOCAL_BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
+      - key: LOCAL_CORS_ORIGINS
+        sync: false
+      - key: LOCAL_REQUIRE_DOCUMENT_REVIEW
+        value: "true"
+      - key: CLIENT_ANDROID_APP_URL
+        sync: false

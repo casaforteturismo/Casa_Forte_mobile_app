@@ -43,7 +43,7 @@ export default function ClientHome() {
   const navigate = useNavigate();
 
   const clientTrips = trips.filter(
-    (trip) => trip.clientId === auth?.clientId && isClientVisibleTrip(trip)
+    (trip) => (Boolean(auth?.accessToken) || trip.clientId === auth?.clientId) && isClientVisibleTrip(trip)
   );
   const nextTrip =
     clientTrips.find((trip) => trip.status === "IN_PROGRESS") ??

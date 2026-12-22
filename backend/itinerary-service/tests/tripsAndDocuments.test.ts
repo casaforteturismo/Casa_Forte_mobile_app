@@ -287,6 +287,10 @@ describe("trip and document handlers", () => {
           destination: "Paris",
           startDate: "2026-09-10",
           endDate: "2026-09-18",
+          routeLegs: [
+            { legId: "ida", origin: "Recife", destination: "Paris", date: "2026-09-10", time: "18:30", transport: "FLIGHT", latitude: 48.7262, longitude: 2.3652, originLatitude: -8.0585, originLongitude: -34.8848 },
+            { legId: "trem", origin: "Paris", destination: "Lyon", date: "2026-09-12", transport: "TRAIN", latitude: 45.7606, longitude: 4.859 }
+          ],
           status: "CONFIRMED",
           clientId: "client_001",
           clientName: "Cliente Teste",
@@ -310,6 +314,41 @@ describe("trip and document handlers", () => {
     );
     expect(putCall?.[0].input.Item.GSI1PK).toBe("USER#client_001");
     expect(putCall?.[0].input.Item.GSI2PK).toBe("SELLER#seller_001");
+    expect(putCall?.[0].input.Item.routeLegs.map(({ legId }: { legId: string }) => legId)).toEqual(["ida", "trem"]);
+    expect(body.data.trip.routeLegs).toEqual(putCall?.[0].input.Item.routeLegs);
+    expect(body.data.trip.routeLegs[0]).toMatchObject({ originLatitude: -8.0585, originLongitude: -34.8848 });
+  });
+
+  it("retains route legs on older trip requests and rejects a stale route edit", async () => {
+    const updatedAt = "2026-09-05T11:00:00.000Z";
+    const routeLegs = [{ legId: "ida", origin: "Recife", destination: "Paris", transport: "FLIGHT" }];
+    mocks.authenticate.mockResolvedValue({ userId: "admin_001", roles: ["ADMIN"], rawClaims: {} });
+    mocks.dynamoSend.mockResolvedValueOnce({ Item: { ...trip, routeLegs, updatedAt } });
+
+    const keepRoute = {
+      tripId: trip.tripId, clientId: trip.clientId, title: "Paris 2026", destination: trip.destination,
+      startDate: trip.startDate, endDate: trip.endDate, status: "COMPLETED"
+    };
+    const response = await upsertTrip(baseEvent({ body: { ...keepRoute, routeLegs } }));
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body ?? "{}").data.trip.routeLegs).toEqual(routeLegs);
+    expect(mocks.dynamoSend.mock.calls.at(-1)?.[0].input).toMatchObject({
+      ConditionExpression: "updatedAt = :updatedAt",
+      ExpressionAttributeValues: { ":updatedAt": updatedAt }
+    });
+
+    mocks.dynamoSend.mockClear();
+    mocks.dynamoSend.mockResolvedValueOnce({ Item: { ...trip, routeLegs, updatedAt } });
+    const stale = await upsertTrip(baseEvent({ body: { ...keepRoute, routeLegs: [], expectedUpdatedAt: "2026-09-01T11:00:00.000Z" } }));
+    expect(stale.statusCode).toBe(409);
+    expect(mocks.dynamoSend).toHaveBeenCalledTimes(1);
+
+    mocks.dynamoSend.mockResolvedValueOnce({ Item: { ...trip, routeLegs, updatedAt } });
+    const renamed = await upsertTrip(baseEvent({
+      body: { ...keepRoute, routeLegs: [{ ...routeLegs[0], destination: "Versalhes" }] }
+    }));
+    expect(renamed.statusCode).toBe(400);
+    expect(JSON.parse(renamed.body ?? "{}").error.message).toContain("latitude e a longitude");
   });
 
   it("forces seller-owned trips to the authenticated seller", async () => {
@@ -323,6 +362,7 @@ describe("trip and document handlers", () => {
       baseEvent({
         body: {
           title: "Lisboa 2026",
+          origin: " Recife ",
           destination: "Lisboa",
           startDate: "2026-10-10",
           endDate: "2026-10-18",
@@ -338,6 +378,23 @@ describe("trip and document handlers", () => {
     expect(response.statusCode).toBe(201);
     expect(putCall?.[0].input.Item.sellerId).toBe("seller_001");
     expect(putCall?.[0].input.Item.GSI2PK).toBe("SELLER#seller_001");
+    expect(putCall?.[0].input.Item.origin).toBe("Recife");
+    expect(JSON.parse(response.body ?? "{}").data.trip.origin).toBe("Recife");
+  });
+
+  it.each([
+    ["2027-02-29", "2027-03-01"],
+    ["2028-04-31", "2028-05-01"],
+    ["2028-05-04", "2028-05-03"],
+    ["29/02/2028", "2028-03-01"],
+    ["0000-01-01", "2028-03-01"]
+  ])("rejects an invalid trip period %s to %s before writing", async (startDate, endDate) => {
+    mocks.authenticate.mockResolvedValue({ userId: "admin_001", roles: ["ADMIN"], rawClaims: {} });
+    const response = await upsertTrip(baseEvent({
+      body: { title: "Viagem", destination: "Lisboa", clientId: "client_001", status: "DRAFT", startDate, endDate }
+    }));
+    expect(response.statusCode).toBe(400);
+    expect(mocks.dynamoSend).not.toHaveBeenCalled();
   });
 
   it("blocks a seller from creating a trip for a client outside their portfolio", async () => {

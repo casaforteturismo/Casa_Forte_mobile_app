@@ -2,6 +2,21 @@
 
 Aplicativo React Native + TypeScript para Android e iOS.
 
+As duas plataformas oferecem exclusivamente a experiencia do cliente (`CLIENT`):
+viagens, reservas, roteiros, documentos, preparativos e atendimento.
+Administradores e vendedores acessam o painel web; suas contas sao recusadas
+no login mobile e na restauracao de sessoes antigas.
+
+Para preparar a versao de loja, consulte [deploy iOS/TestFlight](IOS_RELEASE.md).
+O guia inclui API HTTPS conectada ao Neon, ambiente de producao, acesso Expo,
+assinatura Apple e pendencias antes da submissao.
+
+Para gerar o APK Android e o app iOS de simulador com dados fictícios e sem API,
+consulte [Builds de teste](TEST_BUILDS.md).
+
+A organização das telas do cliente e o roteiro de validação visual das duas
+plataformas estão em [Experiência do cliente](../docs/mobile-client-experience.md).
+
 ## iOS e testes no Windows
 
 Consulte [iOS: build e testes](IOS_TESTING.md) para gerar um app de simulador,

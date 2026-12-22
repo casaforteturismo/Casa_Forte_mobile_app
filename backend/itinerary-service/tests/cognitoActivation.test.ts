@@ -10,6 +10,15 @@ const mocks = vi.hoisted(() => {
 vi.mock("../src/data/dynamo.js", () => ({ dynamo: { send: mocks.dynamoSend } }));
 vi.mock("../src/data/cognito.js", () => ({ cognito: { send: mocks.cognitoSend } }));
 vi.mock("../src/services/activationEmail.js", () => ({ sendActivationEmail: mocks.sendEmail, assertActivationEmailConfigured: mocks.configured }));
+vi.mock("@aws-sdk/client-cognito-identity-provider", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@aws-sdk/client-cognito-identity-provider")>();
+  return {
+    ...actual,
+    paginateListUsers: async function* (_configuration: unknown, input: ConstructorParameters<typeof actual.ListUsersCommand>[0]) {
+      yield await mocks.cognitoSend(new actual.ListUsersCommand(input));
+    }
+  };
+});
 
 const { activateCognitoClient, resendCognitoClientActivation, inviteCognitoClient, enforceActivationRateLimit } =
   await import("../src/services/cognitoClientActivation.js");
@@ -20,6 +29,7 @@ const token = `${userId}.${"a".repeat(43)}`;
 const password = "ClientChosen#2026";
 type Row = Record<string, unknown>;
 let row: Row | undefined;
+let profileRow: Row | undefined;
 let providerStatus: string;
 let enabled: boolean;
 let groups: string[];
@@ -31,6 +41,7 @@ beforeEach(() => {
   providerStatus = "FORCE_CHANGE_PASSWORD";
   enabled = true;
   groups = ["CLIENT"];
+  profileRow = undefined;
   row = { PK: `USER#${userId}`, SK: "CLIENT_ACTIVATION", userId, username: "client@example.test",
     name: "Cliente", email: "client@example.test", tokenHash: hashActivationToken(token),
     expiresAt: Date.now() + 86400000, state: "PENDING" };
@@ -41,6 +52,9 @@ beforeEach(() => {
       case "AdminGetUserCommand": return { Enabled: enabled, UserStatus: providerStatus };
       case "AdminListGroupsForUserCommand": return { Groups: groups.map((GroupName) => ({ GroupName })) };
       case "AdminCreateUserCommand": return { User: { Username: "client@example.test", Attributes: [{ Name: "sub", Value: userId }] } };
+      case "ListUsersCommand": return { Users: command.input.Filter === 'email = "client@example.test"'
+        ? [{ Attributes: [{ Name: "sub", Value: userId }, { Name: "email", Value: "client@example.test" }] }]
+        : [] };
       case "AdminSetUserPasswordCommand": providerStatus = "CONFIRMED"; return {};
       default: return {};
     }
@@ -50,6 +64,17 @@ beforeEach(() => {
     if (command.constructor.name === "GetCommand") return { Item: row && structuredClone(row) };
     if (command.constructor.name === "PutCommand") { row = structuredClone(input.Item); return {}; }
     if (command.constructor.name === "DeleteCommand") { row = undefined; return {}; }
+    if (command.constructor.name === "TransactWriteCommand") {
+      const [publish, profile] = input.TransactItems;
+      if (!row || row.state !== "SENDING" ||
+          row.tokenHash !== publish.Update.ExpressionAttributeValues[":hash"] || profileRow) {
+        throw conditionalFailure();
+      }
+      row.state = "PENDING";
+      delete row.processingExpiresAt;
+      profileRow = structuredClone(profile.Put.Item);
+      return {};
+    }
     if (input.Key.PK.startsWith("ACTIVATION_RATE#")) return {};
     const values = input.ExpressionAttributeValues;
     if (input.UpdateExpression.includes(":processing") && input.UpdateExpression.startsWith("SET #state = :processing")) {
@@ -111,6 +136,26 @@ describe("Cognito client activation", () => {
     await expect(activateCognitoClient({ token: receivedToken, password })).resolves.toEqual({ activated: true });
   });
 
+  it("publishes the profile together with the invitation and preserves both after a lost response", async () => {
+    const implementation = mocks.dynamoSend.getMockImplementation()!;
+    mocks.dynamoSend.mockImplementation(async (command) => {
+      const result = await implementation(command);
+      if (command.constructor.name === "TransactWriteCommand") throw new Error("Lost database response");
+      return result;
+    });
+    await expect(inviteCognitoClient({
+      name: "Cliente", email: "client@example.test", role: "CLIENT",
+      profile: { cpf: "529.982.247-25", address: { city: "Recife" } }
+    })).rejects.toMatchObject({ statusCode: 503 });
+    expect(profileRow).toMatchObject({
+      PK: `USER#${userId}`, SK: "CLIENT_PROFILE", version: 1,
+      profile: { cpf: "52998224725", address: { city: "Recife" } }
+    });
+    expect(row?.state).toBe("PENDING");
+    expect(mocks.cognitoSend.mock.calls.some(([command]) => command.constructor.name === "AdminDeleteUserCommand")).toBe(false);
+    expect(mocks.sendEmail.mock.calls[0][0]).not.toHaveProperty("profile");
+  });
+
   it("accepts the client password once and verifies email only after an atomic claim", async () => {
     await expect(activateCognitoClient({ token, password })).resolves.toEqual({ activated: true });
     expect(row?.state).toBe("ACTIVATED");
@@ -122,6 +167,19 @@ describe("Cognito client activation", () => {
     expect(passwordCommands[0][0].input).toMatchObject({ Password: password, Permanent: true });
     await expect(activateCognitoClient({ token, password })).rejects.toMatchObject({ statusCode: 400 });
     expect(mocks.cognitoSend.mock.calls.filter(([command]) => command.constructor.name === "AdminSetUserPasswordCommand")).toHaveLength(1);
+  });
+
+  it("uses the same atomic claim for the mailed password and browser link", async () => {
+    const email = "client@example.test";
+    const invite = await inviteCognitoClient({ name: "Cliente", email, role: "CLIENT" });
+    const sent = mocks.sendEmail.mock.calls[0][0];
+    expect(sent.temporaryPassword).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    expect(JSON.stringify(invite)).not.toContain(sent.temporaryPassword);
+    const firstAccess = { email, temporaryPassword: sent.temporaryPassword, password };
+    await expect(activateCognitoClient({ ...firstAccess, email: "wrong@example.test" })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(activateCognitoClient(firstAccess)).resolves.toEqual({ activated: true });
+    const sentToken = new URLSearchParams(new URL(sent.activationUrl).hash.slice(1)).get("token")!;
+    await expect(activateCognitoClient({ token: sentToken, password })).rejects.toMatchObject({ statusCode: 400 });
   });
 
   it("allows only one of two concurrent requests to set the password", async () => {

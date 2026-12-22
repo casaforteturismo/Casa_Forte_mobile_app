@@ -6,7 +6,11 @@ const transport = vi.hoisted(() => ({
 vi.mock("nodemailer", () => ({ default: { createTransport: transport.createTransport } }));
 vi.mock("../src/integrations/secrets.js", () => ({ getSecretString: transport.getSecretString }));
 const { sendActivationEmail, assertActivationEmailConfigured } = await import("../src/services/activationEmail.js");
-const invitation = { email: "client@example.test", name: "Cliente", activationUrl: "https://portal.example.test/activate-account#token=test-token", expiresAt: Date.now() + 86_400_000 };
+const invitation = {
+  email: "client@example.test", name: "Cliente",
+  activationUrl: "https://portal.example.test/activate-account#token=test-token",
+  temporaryPassword: "temporary-password-used-in-test"
+};
 
 describe("activation email SMTP transport", () => {
   beforeEach(() => {
@@ -18,19 +22,34 @@ describe("activation email SMTP transport", () => {
     vi.stubEnv("SMTP_PASSWORD", "test-smtp-secret");
     vi.stubEnv("MAIL_FROM", "travel@example.test");
     vi.stubEnv("SMTP_CONFIG_SECRET_ID", "");
+    vi.stubEnv("CLIENT_IOS_APP_URL", "");
+    vi.stubEnv("CLIENT_ANDROID_APP_URL", "");
     transport.createTransport.mockReturnValue({ sendMail: transport.sendMail, close: transport.close });
     transport.sendMail.mockResolvedValue({ accepted: [invitation.email], rejected: [] });
   });
   afterEach(() => vi.unstubAllEnvs());
 
-  it("sends only the activation link over verified TLS and closes the transport", async () => {
+  it("sends both installation links and the temporary password in the same email", async () => {
+    vi.stubEnv("CLIENT_IOS_APP_URL", "https://ios.example.test/install");
+    vi.stubEnv("CLIENT_ANDROID_APP_URL", "https://android.example.test/install");
     await sendActivationEmail(invitation);
     expect(transport.createTransport).toHaveBeenCalledWith(expect.objectContaining({ secure: true, logger: false, debug: false,
       tls: { rejectUnauthorized: true, minVersion: "TLSv1.2" }, disableFileAccess: true, disableUrlAccess: true }));
     const message = transport.sendMail.mock.calls[0][0];
     expect(message.text).toContain(invitation.activationUrl);
+    expect(message.text).toContain(`Senha temporária: ${invitation.temporaryPassword}`);
+    expect(message.text).toContain("https://ios.example.test/install");
+    expect(message.text).toContain("https://android.example.test/install");
     expect(message).not.toHaveProperty("password");
     expect(transport.close).toHaveBeenCalledOnce();
+  });
+  it("sends the password and browser activation while the app links are unavailable", async () => {
+    await assertActivationEmailConfigured();
+    await sendActivationEmail(invitation);
+    const message = transport.sendMail.mock.calls[0][0];
+    expect(message.text).toContain(invitation.temporaryPassword);
+    expect(message.text).toContain(invitation.activationUrl);
+    expect(message.text).not.toContain("Instale o app");
   });
   it("requires STARTTLS on the submission port", async () => {
     vi.stubEnv("SMTP_PORT", "587"); vi.stubEnv("SMTP_SECURE", "false");

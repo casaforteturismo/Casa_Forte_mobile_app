@@ -2,6 +2,34 @@
 
 Lambdas Node.js + TypeScript para os fluxos iniciais de viagens, documentos e roteiros.
 
+O servidor Node da pilha principal tambem aceita **Neon/PostgreSQL** por
+`DATABASE_URL`, incluindo todos os modulos e PDFs. Veja o [guia de configuracao,
+migracao e importacao](../../docs/neon.md). Os scripts `local:start`, `local:dev`
+e `db:*` carregam o arquivo `.env` automaticamente. As Lambdas AWS continuam
+usando DynamoDB/S3.
+
+## Gestão na API local
+
+A pilha local também implementa o CRM completo: contatos/funil/tarefas, configurações publicadas, propostas versionadas, conversão em vendas, operação de grupos, fornecedores/biblioteca, financeiro, contratos, pós-venda e notificações. Consulte o [guia operacional](../../docs/gestao-completa.md) e a [matriz de acesso](../../docs/roles-and-permissions.md).
+
+| Método | Rota | Acesso |
+| --- | --- | --- |
+| GET | `/agency` | Identidade e atendimento publicados; sem permissões internas |
+| GET | `/crm` | Equipe, conforme carteira |
+| POST/PUT | `/crm/opportunities[/{id}]`, `/crm/tasks[/{id}]` | Equipe, conforme carteira e versão |
+| GET | `/office` | Equipe; custos/financeiro conforme permissão |
+| POST | `/office/commands` | Comandos tipados em `contracts/office.types.ts`, com autorização no servidor |
+| POST | `/public/action` | Token de compartilhamento; proposta, documento ou pesquisa específicos |
+| GET | `/trips/{id}/experience` | Usuário autorizado na viagem ou no grupo |
+| POST | `/trips/{id}/checklist` | Checklist individual, com versão |
+| POST | `/trips/{id}/survey/{caseId}` | Resposta de pesquisa do viajante autorizado |
+| GET | `/notifications` | Avisos do próprio usuário |
+| POST | `/notifications/read` | Marcar avisos próprios como lidos |
+
+As gravações do banco local são atômicas dentro de um único processo. O servidor preserva uma cópia diária anterior à primeira substituição em `LOCAL_DATA_DIR/backups`; os arquivos PDF precisam ser incluídos separadamente na cópia completa do diretório de dados. As rotinas internas executam na inicialização e a cada minuto enquanto o processo estiver ativo.
+
+Os novos endpoints desta seção não foram migrados para as Lambdas/DynamoDB. Provedores de reservas, WhatsApp, financeiro, push e assinatura eletrônica serão conectados na etapa final definida pelo usuário. O controle financeiro interno não executa transações bancárias; os contratos registram confirmação de leitura.
+
 ## Responsabilidades
 
 - Listar viagens acessiveis por cliente, vendedor ou admin.
