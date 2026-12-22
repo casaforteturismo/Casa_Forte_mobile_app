@@ -16,7 +16,7 @@ export interface SqlPool {
   end(): Promise<void>;
 }
 
-export const postgresConfig = (connectionString: string): PoolConfig => {
+export const postgresConfig = (connectionString: string, options: { allowRenderInternalNoTls?: boolean } = {}): PoolConfig => {
   let url: URL;
   try { url = new URL(connectionString); }
   catch { throw new Error("DATABASE_URL must be a valid PostgreSQL connection string."); }
@@ -24,14 +24,19 @@ export const postgresConfig = (connectionString: string): PoolConfig => {
     throw new Error("DATABASE_URL must include a PostgreSQL host and database.");
   }
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  const allowRenderInternalNoTls = options.allowRenderInternalNoTls ??
+    (process.env.APP_HOSTING_MODE === "render" && process.env.DATABASE_SSL_MODE === "disable");
   const sslMode = url.searchParams.get("sslmode");
   if (!local) {
-    if (sslMode && !["require", "verify-ca", "verify-full"].includes(sslMode)) {
+    if (allowRenderInternalNoTls) {
+      url.searchParams.delete("sslmode");
+    } else if (sslMode && !["require", "verify-ca", "verify-full"].includes(sslMode)) {
       throw new Error("Remote PostgreSQL connections require verified TLS.");
+    } else {
+      // pg parses SSL options from the URL; verify-full keeps certificate validation
+      // even when a copied Neon URL originally used sslmode=require.
+      url.searchParams.set("sslmode", "verify-full");
     }
-    // pg parses SSL options from the URL; verify-full keeps certificate validation
-    // even when a copied Neon URL originally used sslmode=require.
-    url.searchParams.set("sslmode", "verify-full");
     url.searchParams.delete("uselibpqcompat");
     for (const key of ["sslcert", "sslkey", "sslrootcert"]) {
       if (url.searchParams.has(key)) throw new Error("Use the standard Neon TLS connection string without certificate file parameters.");

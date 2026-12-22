@@ -217,7 +217,7 @@ const dataDir = resolve(process.env.LOCAL_DATA_DIR ?? join(process.cwd(), "..", 
 const dbPath = join(dataDir, "db.json");
 const databaseUrl = process.env.DATABASE_URL?.trim();
 if (process.env.DATABASE_URL !== undefined && !databaseUrl) {
-  throw new Error("DATABASE_URL is empty. Configure the Neon connection string or remove the variable to use local storage.");
+  throw new Error("DATABASE_URL is empty. Configure a PostgreSQL connection string or remove the variable to use local storage.");
 }
 const postgres = databaseUrl ? createPostgresStore(databaseUrl) : undefined;
 const postgresSnapshots = new WeakMap<LocalDb, Snapshot<LocalDb>>();
@@ -499,7 +499,7 @@ const initializeStorage = async () => {
   if (postgres) {
     await postgres.migrate();
     if (existsSync(dbPath) && !await postgres.hasState()) {
-      throw new Error("Local data exists. Run npm run db:import-local before starting with Neon to preserve users, trips and PDFs.");
+      throw new Error("Local data exists. Run npm run db:import-local before starting with PostgreSQL to preserve users, trips and PDFs.");
     }
     await postgres.initialize(buildSeedDb(), (raw) => {
       const db = normalizeDb(JSON.stringify(raw));
@@ -1940,7 +1940,7 @@ export const startLocalServer = async () => {
   const address = server.address();
   const actualPort = address && typeof address === "object" ? address.port : port;
   console.log(`Casa Forte local API running on http://${host}:${actualPort}`);
-  console.log(`Storage: ${postgres ? "PostgreSQL (Neon), including PDFs" : "local JSON and PDFs"}`);
+  console.log(`Storage: ${postgres ? "PostgreSQL, including PDFs" : "local JSON and PDFs"}`);
   if (configuredPublicBaseUrl) {
     console.log(`Public base URL: ${configuredPublicBaseUrl}`);
   }
@@ -1966,7 +1966,7 @@ if (import.meta.url === invokedFile) {
   catch (error) {
     // Connection errors can contain database credentials. Print only setup errors
     // written by this application; driver failures get a generic diagnostic.
-    const message = error instanceof Error && !('code' in error) ? error.message : "Could not initialize PostgreSQL. Check DATABASE_URL and Neon availability.";
+    const message = error instanceof Error && !('code' in error) ? error.message : "Could not initialize PostgreSQL. Check DATABASE_URL and database availability.";
     console.error(message);
     await postgres?.close();
     process.exitCode = 1;

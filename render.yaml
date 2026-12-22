@@ -19,6 +19,10 @@ services:
         value: production
       - key: APP_HOSTING_MODE
         value: render
+      - key: DATABASE_SSL_MODE
+        value: disable
+      - key: DATABASE_SSL_MODE
+        value: disable
       - key: DATABASE_URL
         sync: false
       - key: LOCAL_BOOTSTRAP_ADMIN_EMAIL

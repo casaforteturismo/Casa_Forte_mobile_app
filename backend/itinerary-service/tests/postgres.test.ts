@@ -125,4 +125,10 @@ describe("PostgreSQL connection configuration", () => {
     expect(() => postgresConfig("secret-password")).toThrow("valid PostgreSQL");
     expect(() => postgresConfig("https://example.com/db")).toThrow("PostgreSQL host");
   });
+
+  it("allows explicit internal Render PostgreSQL URLs without TLS", () => {
+    const config = postgresConfig("postgres://role:secret@dpg-internal:5432/casa_forte", { allowRenderInternalNoTls: true });
+    expect(new URL(config.connectionString!).searchParams.has("sslmode")).toBe(false);
+    expect(() => postgresConfig("postgres://role:secret@db.example.com/casa_forte?sslmode=disable")).toThrow("TLS");
+  });
 });
