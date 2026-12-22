@@ -1917,7 +1917,9 @@ export const server = createServer(async (request, response) => {
       typeof error === "object" && error !== null && "statusCode" in error
         ? Number(error.statusCode)
         : 500;
-    const message = statusCode >= 500 ? "Erro interno" : error instanceof Error ? error.message : "Erro interno";
+    const message = error instanceof HttpError
+      ? error.message
+      : statusCode >= 500 ? "Erro interno" : error instanceof Error ? error.message : "Erro interno";
 
     if (statusCode >= 500) {
       console.error("API request failed", { requestId, name: error instanceof Error ? error.name : "Error" });

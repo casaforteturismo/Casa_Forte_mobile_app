@@ -45,6 +45,7 @@ const smtpConfiguration = async () => {
     if (config.SMTP_PORT === 465 && !secure) throw new Error();
     return { ...config, secure };
   } catch {
+    console.error("Activation SMTP configuration invalid");
     throw unavailable();
   }
 };
@@ -95,7 +96,16 @@ export const sendActivationEmail = async (input: ActivationEmail): Promise<void>
     } finally {
       transport.close();
     }
-  } catch {
+  } catch (error) {
+    const smtpError = typeof error === "object" && error !== null ? error as {
+      name?: unknown; code?: unknown; responseCode?: unknown; command?: unknown;
+    } : {};
+    console.error("Activation email delivery failed", {
+      name: typeof smtpError.name === "string" ? smtpError.name : "Error",
+      code: typeof smtpError.code === "string" ? smtpError.code : undefined,
+      responseCode: typeof smtpError.responseCode === "number" ? smtpError.responseCode : undefined,
+      command: typeof smtpError.command === "string" ? smtpError.command : undefined,
+    });
     throw unavailable();
   }
 };
