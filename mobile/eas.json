@@ -65,6 +65,7 @@
       "channel": "client-tests",
       "env": {
         "EXPO_PUBLIC_APP_ENV": "render-staging",
+        "EXPO_PUBLIC_API_BASE_URL": "https://casa-forte-mobile-app.onrender.com",
         "EXPO_PUBLIC_DEMO_MODE": "false",
         "EXPO_PUBLIC_AUTH_PROVIDER": "local"
       },
