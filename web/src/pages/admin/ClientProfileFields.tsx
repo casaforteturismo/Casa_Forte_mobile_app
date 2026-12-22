@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { formatDate } from "../../mock";
 import {
   clientActivationContract,
@@ -37,6 +37,49 @@ export function ClientProfileFields({ profile, onChange }: {
 }) {
   const preferencesId = useId();
   const notesId = useId();
+  const [postalCodeStatus, setPostalCodeStatus] = useState("");
+  const lastLookedUpPostalCode = useRef("");
+  const postalCode = (profile.address?.postalCode ?? "").replace(/\D/g, "");
+
+  useEffect(() => {
+    if (postalCode.length !== 8 || lastLookedUpPostalCode.current === postalCode) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setPostalCodeStatus("Buscando endereço…");
+      try {
+        const response = await fetch(`https://viacep.com.br/ws/${postalCode}/json/`, { signal: controller.signal });
+        if (!response.ok) throw new Error("postal lookup failed");
+        const result = await response.json() as {
+          erro?: boolean; logradouro?: string; bairro?: string; localidade?: string; uf?: string;
+        };
+        if (result.erro) {
+          setPostalCodeStatus("CEP não encontrado. Você pode preencher o endereço manualmente.");
+          return;
+        }
+        lastLookedUpPostalCode.current = postalCode;
+        onChange({
+          ...profile,
+          address: {
+            ...profile.address,
+            postalCode,
+            street: result.logradouro || profile.address?.street || "",
+            district: result.bairro || profile.address?.district || "",
+            city: result.localidade || profile.address?.city || "",
+            region: result.uf || profile.address?.region || "",
+            country: profile.address?.country || "Brasil",
+          },
+        });
+        setPostalCodeStatus("Endereço preenchido pelo CEP.");
+      } catch {
+        if (!controller.signal.aborted) setPostalCodeStatus("Não foi possível consultar o CEP. Preencha o endereço manualmente.");
+      }
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [onChange, postalCode, profile]);
+
   return (
     <>
       <div className="grid gap-4 sm:grid-cols-3">
@@ -62,9 +105,21 @@ export function ClientProfileFields({ profile, onChange }: {
               autoComplete={autoComplete}
               className={profileFieldClass}
               maxLength={addressFields[key].maxLength}
-              onChange={(event) => onChange({ ...profile, address: { ...profile.address, [key]: event.target.value } })}
+              inputMode={key === "postalCode" ? "numeric" : undefined}
+              onChange={(event) => {
+                if (key === "postalCode") {
+                  const value = event.target.value.replace(/\D/g, "").slice(0, 8);
+                  if (value !== lastLookedUpPostalCode.current) lastLookedUpPostalCode.current = "";
+                  setPostalCodeStatus("");
+                  onChange({ ...profile, address: { ...profile.address, postalCode: value } });
+                  return;
+                }
+                onChange({ ...profile, address: { ...profile.address, [key]: event.target.value } });
+              }}
+              aria-describedby={key === "postalCode" ? "client-postal-code-status" : undefined}
               value={profile.address?.[key] ?? ""}
             />
+            {key === "postalCode" && postalCodeStatus ? <span className="mt-1 block text-xs text-muted" id="client-postal-code-status" role="status">{postalCodeStatus}</span> : null}
           </label>
         ))}
       </fieldset>
