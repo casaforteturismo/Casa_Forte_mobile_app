@@ -223,7 +223,9 @@ const postgres = databaseUrl ? createPostgresStore(databaseUrl) : undefined;
 const postgresSnapshots = new WeakMap<LocalDb, Snapshot<LocalDb>>();
 const pendingFiles = new WeakMap<LocalDb, FileChange[]>();
 const uploadsDir = join(dataDir, "uploads");
-const webDistDir = resolve(process.env.LOCAL_WEB_DIR ?? join(process.cwd(), "..", "..", "web", "dist"));
+const webDistDir = resolve(process.env.LOCAL_WEB_DIR ?? (hostingMode
+  ? join(process.cwd(), "web", "dist")
+  : join(process.cwd(), "..", "..", "web", "dist")));
 const sessionTtlMs = 7 * 24 * 60 * 60 * 1000;
 const transientTokenTtlMs = 10 * 60 * 1000;
 const jsonBodyMaxBytes = 1024 * 1024;

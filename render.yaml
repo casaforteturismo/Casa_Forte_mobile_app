@@ -19,6 +19,8 @@ services:
         value: production
       - key: APP_HOSTING_MODE
         value: render
+      - key: LOCAL_WEB_DIR
+        value: web/dist
       - key: DATABASE_SSL_MODE
         value: disable
       - key: DATABASE_SSL_MODE
