@@ -21,19 +21,11 @@ services:
         value: render
       - key: DATABASE_URL
         sync: false
-      - key: LOCAL_PUBLIC_BASE_URL
-        sync: false
-      - key: CLIENT_ACTIVATION_BASE_URL
-        sync: false
       - key: LOCAL_BOOTSTRAP_ADMIN_EMAIL
         sync: false
       - key: LOCAL_BOOTSTRAP_ADMIN_NAME
         value: Administrador Casa Forte
       - key: LOCAL_BOOTSTRAP_ADMIN_PASSWORD
         sync: false
-      - key: LOCAL_CORS_ORIGINS
-        sync: false
       - key: LOCAL_REQUIRE_DOCUMENT_REVIEW
         value: "true"
-      - key: CLIENT_ANDROID_APP_URL
-        sync: false
